@@ -7,12 +7,14 @@
 ## Текущее состояние
 
 - Cargo-пакет `windy`, edition 2024. Зависимости: `tokio`, `reqwest` (rustls), `serde`/`serde_json`, `thiserror`.
-- `src/main.rs` — точка входа: разбирает `-p <текст>` (аргументы после `-p` склеиваются в одну строку), печатает промпт; без флага выводит usage и возвращает код `2`.
+- `src/main.rs` — тонкая точка входа: делегирует в `cli::run()`.
+- `src/cli/` — разбор `-p <текст>` (аргументы после `-p` склеиваются в одну строку), запуск tokio-runtime (current_thread) и агентского цикла; ответ модели печатается в stdout. Без флага выводит usage и возвращает код `2`, при ошибках — код `1`.
+- `src/core/agent.rs` — минимальный agent loop без инструментов: `Agent<P: Provider>` держит историю (`src/core/context.rs`, `History`: системный промпт + сообщения), вызывает модель и завершается после первого текстового ответа (лимит — `MAX_ITERATIONS` = 8).
 - `src/core/gateway/` — model gateway: трейт `Provider`, OpenAI-совместимый провайдер (`OpenAiProvider`, формат `/chat/completions`). Конфиги: `OpenAiConfig::from_env()` (`OPENAI_API_KEY` обязательная, опциональные `OPENAI_BASE_URL`/`OPENAI_MODEL`) и `OpenAiConfig::apfel()` (локальный сервер `http://127.0.0.1:11434/v1`, модель `apple-foundationmodel`, без ключа; переопределяется `APFEL_BASE_URL`/`APFEL_MODEL`). Выбор провайдера — `provider_from_env()` по `WINDY_PROVIDER` (`openai` | `apfel`, дефолт `openai`). Smoke-проверка: `WINDY_PROVIDER=apfel cargo run --example gateway_smoke`.
 
 ## Структура проекта
 
-Целевая структура модулей в `src/` (`tools/` и `cli/` пока предстоит создать):
+Целевая структура модулей в `src/` (`tools/` пока предстоит создать):
 
 ```text
 src/

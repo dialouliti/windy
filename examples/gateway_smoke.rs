@@ -1,3 +1,6 @@
+// Smoke-проверка gateway: включает весь core, но использует только gateway.
+#![allow(dead_code)]
+
 #[path = "../src/core/mod.rs"]
 mod core;
 

@@ -47,8 +47,8 @@ pub struct ChatRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatResponse {
-    pub id: String,
     pub choices: Vec<Choice>,
+    #[allow(dead_code)] // понадобится для бюджета токенов в контекст-менеджере
     pub usage: Option<Usage>,
 }
 
@@ -61,10 +61,12 @@ impl ChatResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Choice {
     pub message: Message,
+    #[allow(dead_code)] // цикл будет ветвиться по finish_reason при подключении tools
     pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
+#[allow(dead_code)] // читается контекст-менеджером при учёте бюджета токенов
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
