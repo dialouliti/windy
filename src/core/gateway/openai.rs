@@ -6,45 +6,12 @@ use crate::core::gateway::error::GatewayError;
 use crate::core::gateway::provider::Provider;
 use crate::core::gateway::types::{ChatRequest, ChatResponse};
 
-const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
-const DEFAULT_MODEL: &str = "gpt-4o-mini";
-const APFEL_BASE_URL: &str = "http://127.0.0.1:11434/v1";
-const APFEL_MODEL: &str = "apple-foundationmodel";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-
 #[derive(Debug, Clone)]
 pub struct OpenAiConfig {
     pub api_key: Option<String>,
     pub base_url: String,
     pub model: String,
-}
-
-impl OpenAiConfig {
-    pub fn from_env() -> Result<Self, GatewayError> {
-        let api_key = std::env::var("OPENAI_API_KEY")
-            .map_err(|_| GatewayError::MissingApiKey("OPENAI_API_KEY".to_string()))?;
-        let base_url =
-            std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
-        let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
-
-        Ok(Self {
-            api_key: Some(api_key),
-            base_url,
-            model,
-        })
-    }
-
-    pub fn apfel() -> Self {
-        let base_url =
-            std::env::var("APFEL_BASE_URL").unwrap_or_else(|_| APFEL_BASE_URL.to_string());
-        let model = std::env::var("APFEL_MODEL").unwrap_or_else(|_| APFEL_MODEL.to_string());
-
-        Self {
-            api_key: None,
-            base_url,
-            model,
-        }
-    }
+    pub request_timeout: Duration,
 }
 
 pub struct OpenAiProvider {
@@ -64,7 +31,7 @@ impl OpenAiProvider {
 
         let client = reqwest::Client::builder()
             .default_headers(headers)
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(config.request_timeout)
             .build()?;
 
         Ok(Self { client, config })

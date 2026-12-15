@@ -1,16 +1,61 @@
-use std::process::ExitCode;
+mod config;
 
-use crate::core::agent::Agent;
-use crate::core::gateway::provider_from_env;
+use std::{path::PathBuf, process::ExitCode};
+
+use clap::Parser;
+
+use crate::core::{agent::Agent, gateway::OpenAiProvider};
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are windy, a headless CLI coding agent. Answer concisely.";
 
-pub fn run() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+#[derive(Debug, Parser)]
+#[command(name = "windy", version, about = "Headless coding agent")]
+struct Cli {
+    #[arg(long, value_enum)]
+    provider: Option<config::ProviderKind>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    base_url: Option<String>,
+    #[arg(long)]
+    max_iterations: Option<usize>,
+    #[arg(long)]
+    request_timeout_secs: Option<u64>,
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+    #[arg(short = 'p', value_name = "TEXT", required = true, num_args = 1.., allow_hyphen_values = true)]
+    prompt: Vec<String>,
+}
 
-    let Some(prompt) = parse_prompt(&args) else {
-        eprintln!("Usage: windy -p <text>");
-        return ExitCode::from(2);
+impl Cli {
+    fn prompt(&self) -> String {
+        self.prompt.join(" ")
+    }
+}
+
+pub fn run() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = err.exit_code() as u8;
+            let _ = err.print();
+            return ExitCode::from(code);
+        }
+    };
+
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(err) => {
+            eprintln!("{}", config::ConfigError::CurrentDir(err));
+            return ExitCode::FAILURE;
+        }
+    };
+    let config = match config::load(&cli, &cwd) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
     };
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -24,11 +69,11 @@ pub fn run() -> ExitCode {
         }
     };
 
-    runtime.block_on(run_inner(&prompt))
+    runtime.block_on(run_inner(&cli.prompt(), &config))
 }
 
-async fn run_inner(prompt: &str) -> ExitCode {
-    let provider = match provider_from_env() {
+async fn run_inner(prompt: &str, config: &config::ResolvedConfig) -> ExitCode {
+    let provider = match OpenAiProvider::new(config.provider_config()) {
         Ok(provider) => provider,
         Err(err) => {
             eprintln!("{err}");
@@ -37,7 +82,12 @@ async fn run_inner(prompt: &str) -> ExitCode {
     };
 
     let model = provider.model().to_string();
-    let mut agent = Agent::new(provider, model, DEFAULT_SYSTEM_PROMPT.to_string());
+    let mut agent = Agent::new(
+        provider,
+        model,
+        DEFAULT_SYSTEM_PROMPT.to_string(),
+        config.max_iterations(),
+    );
 
     match agent.run(prompt).await {
         Ok(text) => {
@@ -51,11 +101,38 @@ async fn run_inner(prompt: &str) -> ExitCode {
     }
 }
 
-fn parse_prompt(args: &[String]) -> Option<String> {
-    if args.first().map(String::as_str) != Some("-p") {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_all_prompt_arguments() {
+        let cli = Cli::try_parse_from(["windy", "-p", "hello", "from", "windy"]).unwrap();
+
+        assert_eq!(cli.prompt(), "hello from windy");
     }
 
-    let text = args[1..].join(" ");
-    (!text.is_empty()).then_some(text)
+    #[test]
+    fn accepts_options_before_prompt() {
+        let cli = Cli::try_parse_from([
+            "windy",
+            "--provider",
+            "apfel",
+            "--max-iterations",
+            "4",
+            "-p",
+            "hello",
+        ])
+        .unwrap();
+
+        assert_eq!(cli.provider, Some(config::ProviderKind::Apfel));
+        assert_eq!(cli.max_iterations, Some(4));
+        assert_eq!(cli.prompt(), "hello");
+    }
+
+    #[test]
+    fn rejects_missing_or_empty_prompt() {
+        assert!(Cli::try_parse_from(["windy"]).is_err());
+        assert!(Cli::try_parse_from(["windy", "-p"]).is_err());
+    }
 }

@@ -1,0 +1,680 @@
+use std::{
+    fmt, fs, io,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
+
+use clap::ValueEnum;
+use serde::Deserialize;
+use thiserror::Error;
+
+use super::Cli;
+use crate::core::gateway::OpenAiConfig;
+
+const DEFAULT_MAX_ITERATIONS: usize = 8;
+const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
+const DEFAULT_APFEL_BASE_URL: &str = "http://127.0.0.1:11434/v1";
+const DEFAULT_APFEL_MODEL: &str = "apple-foundationmodel";
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to determine current directory: {0}")]
+    CurrentDir(io::Error),
+    #[error("failed to read config {path}: {source}")]
+    Read { path: PathBuf, source: io::Error },
+    #[error("failed to parse config {path}: invalid TOML")]
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    #[error("invalid value for {name}={value}: {reason}")]
+    InvalidEnv {
+        name: String,
+        value: String,
+        reason: String,
+    },
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+    #[error("missing API key: set OPENAI_API_KEY")]
+    MissingApiKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum ProviderKind {
+    Openai,
+    Apfel,
+}
+
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Openai => f.write_str("openai"),
+            Self::Apfel => f.write_str("apfel"),
+        }
+    }
+}
+
+impl FromStr for ProviderKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "openai" => Ok(Self::Openai),
+            "apfel" => Ok(Self::Apfel),
+            _ => Err("expected openai or apfel".to_string()),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProviderSettings {
+    base_url: String,
+    model: String,
+}
+
+pub struct ResolvedConfig {
+    provider: ProviderKind,
+    max_iterations: usize,
+    request_timeout_secs: u64,
+    openai: ProviderSettings,
+    apfel: ProviderSettings,
+    openai_api_key: Option<String>,
+}
+
+impl Default for ResolvedConfig {
+    fn default() -> Self {
+        Self {
+            provider: ProviderKind::Openai,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+            openai: ProviderSettings {
+                base_url: DEFAULT_OPENAI_BASE_URL.to_string(),
+                model: DEFAULT_OPENAI_MODEL.to_string(),
+            },
+            apfel: ProviderSettings {
+                base_url: DEFAULT_APFEL_BASE_URL.to_string(),
+                model: DEFAULT_APFEL_MODEL.to_string(),
+            },
+            openai_api_key: None,
+        }
+    }
+}
+
+impl ResolvedConfig {
+    pub fn max_iterations(&self) -> usize {
+        self.max_iterations
+    }
+
+    pub fn provider_config(&self) -> OpenAiConfig {
+        let settings = match self.provider {
+            ProviderKind::Openai => &self.openai,
+            ProviderKind::Apfel => &self.apfel,
+        };
+        OpenAiConfig {
+            api_key: match self.provider {
+                ProviderKind::Openai => self.openai_api_key.clone(),
+                ProviderKind::Apfel => None,
+            },
+            base_url: settings.base_url.clone(),
+            model: settings.model.clone(),
+            request_timeout: Duration::from_secs(self.request_timeout_secs),
+        }
+    }
+
+    fn selected_settings_mut(&mut self) -> &mut ProviderSettings {
+        match self.provider {
+            ProviderKind::Openai => &mut self.openai,
+            ProviderKind::Apfel => &mut self.apfel,
+        }
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_iterations == 0 {
+            return Err(ConfigError::Invalid(
+                "agent.max_iterations must be greater than zero".to_string(),
+            ));
+        }
+        if self.request_timeout_secs == 0 {
+            return Err(ConfigError::Invalid(
+                "gateway.request_timeout_secs must be greater than zero".to_string(),
+            ));
+        }
+        for (name, settings) in [("openai", &self.openai), ("apfel", &self.apfel)] {
+            if settings.model.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "providers.{name}.model must not be empty"
+                )));
+            }
+            if settings.base_url.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "providers.{name}.base_url must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FileConfig {
+    provider: Option<ProviderKind>,
+    agent: AgentOverrides,
+    gateway: GatewayOverrides,
+    providers: ProvidersOverrides,
+}
+
+impl FileConfig {
+    fn apply(self, config: &mut ResolvedConfig) {
+        if let Some(provider) = self.provider {
+            config.provider = provider;
+        }
+        if let Some(max_iterations) = self.agent.max_iterations {
+            config.max_iterations = max_iterations;
+        }
+        if let Some(request_timeout_secs) = self.gateway.request_timeout_secs {
+            config.request_timeout_secs = request_timeout_secs;
+        }
+        self.providers.openai.apply(&mut config.openai);
+        self.providers.apfel.apply(&mut config.apfel);
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AgentOverrides {
+    max_iterations: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct GatewayOverrides {
+    request_timeout_secs: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProvidersOverrides {
+    openai: ProviderOverrides,
+    apfel: ProviderOverrides,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ProviderOverrides {
+    base_url: Option<String>,
+    model: Option<String>,
+}
+
+impl ProviderOverrides {
+    fn apply(self, settings: &mut ProviderSettings) {
+        if let Some(base_url) = self.base_url {
+            settings.base_url = base_url;
+        }
+        if let Some(model) = self.model {
+            settings.model = model;
+        }
+    }
+}
+
+#[derive(Default)]
+struct EnvConfig {
+    provider: Option<ProviderKind>,
+    model: Option<String>,
+    base_url: Option<String>,
+    max_iterations: Option<usize>,
+    request_timeout_secs: Option<u64>,
+    openai: ProviderOverrides,
+    apfel: ProviderOverrides,
+    openai_api_key: Option<String>,
+}
+
+impl EnvConfig {
+    fn read(env: &impl Environment) -> Result<Self, ConfigError> {
+        Ok(Self {
+            provider: parse_env(env, "WINDY_PROVIDER")?,
+            model: env.var("WINDY_MODEL"),
+            base_url: env.var("WINDY_BASE_URL"),
+            max_iterations: parse_env(env, "WINDY_MAX_ITERATIONS")?,
+            request_timeout_secs: parse_env(env, "WINDY_REQUEST_TIMEOUT_SECS")?,
+            openai: ProviderOverrides {
+                base_url: env.var("OPENAI_BASE_URL"),
+                model: env.var("OPENAI_MODEL"),
+            },
+            apfel: ProviderOverrides {
+                base_url: env.var("APFEL_BASE_URL"),
+                model: env.var("APFEL_MODEL"),
+            },
+            openai_api_key: env.var("OPENAI_API_KEY"),
+        })
+    }
+}
+
+trait Environment {
+    fn var(&self, name: &str) -> Option<String>;
+}
+
+struct ProcessEnv;
+
+impl Environment for ProcessEnv {
+    fn var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+}
+
+fn parse_env<T>(env: &impl Environment, name: &str) -> Result<Option<T>, ConfigError>
+where
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    env.var(name)
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|err: T::Err| ConfigError::InvalidEnv {
+                    name: name.to_string(),
+                    value,
+                    reason: err.to_string(),
+                })
+        })
+        .transpose()
+}
+
+pub fn load(cli: &Cli, cwd: &Path) -> Result<ResolvedConfig, ConfigError> {
+    let env = ProcessEnv;
+    let env_config = EnvConfig::read(&env)?;
+    let paths = config_paths(cli, cwd, &env);
+
+    let mut files = Vec::new();
+    for (path, required) in paths {
+        if let Some(file) = read_file(&path, required)? {
+            files.push(file);
+        }
+    }
+
+    resolve(cli, files, env_config)
+}
+
+fn config_paths(cli: &Cli, cwd: &Path, env: &impl Environment) -> Vec<(PathBuf, bool)> {
+    if let Some(path) = &cli.config {
+        return vec![(path.clone(), true)];
+    }
+
+    let mut paths = Vec::new();
+    if let Some(user_path) = user_config_path(env) {
+        paths.push((user_path, false));
+    }
+    paths.push((cwd.join(".windy/config.toml"), false));
+    paths
+}
+
+fn user_config_path(env: &impl Environment) -> Option<PathBuf> {
+    if let Some(path) = env.var("XDG_CONFIG_HOME").filter(|path| !path.is_empty()) {
+        return Some(PathBuf::from(path).join("windy/config.toml"));
+    }
+    env.var("HOME")
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(path).join(".config/windy/config.toml"))
+}
+
+fn read_file(path: &Path, required: bool) -> Result<Option<FileConfig>, ConfigError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !required => return Ok(None),
+        Err(source) => {
+            return Err(ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    toml::from_str(&text)
+        .map(Some)
+        .map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+fn resolve(
+    cli: &Cli,
+    files: Vec<FileConfig>,
+    env: EnvConfig,
+) -> Result<ResolvedConfig, ConfigError> {
+    let mut config = ResolvedConfig::default();
+    for file in files {
+        file.apply(&mut config);
+    }
+
+    env.openai.apply(&mut config.openai);
+    env.apfel.apply(&mut config.apfel);
+
+    if let Some(provider) = cli.provider.or(env.provider) {
+        config.provider = provider;
+    }
+
+    let settings = config.selected_settings_mut();
+    if let Some(model) = env.model {
+        settings.model = model;
+    }
+    if let Some(base_url) = env.base_url {
+        settings.base_url = base_url;
+    }
+    if let Some(model) = &cli.model {
+        settings.model = model.clone();
+    }
+    if let Some(base_url) = &cli.base_url {
+        settings.base_url = base_url.clone();
+    }
+
+    if let Some(max_iterations) = env.max_iterations {
+        config.max_iterations = max_iterations;
+    }
+    if let Some(request_timeout_secs) = env.request_timeout_secs {
+        config.request_timeout_secs = request_timeout_secs;
+    }
+    if let Some(max_iterations) = cli.max_iterations {
+        config.max_iterations = max_iterations;
+    }
+    if let Some(request_timeout_secs) = cli.request_timeout_secs {
+        config.request_timeout_secs = request_timeout_secs;
+    }
+
+    config.validate()?;
+    config.openai_api_key = env.openai_api_key.filter(|key| !key.is_empty());
+    if config.provider == ProviderKind::Openai && config.openai_api_key.is_none() {
+        return Err(ConfigError::MissingApiKey);
+    }
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use clap::Parser;
+
+    use super::*;
+
+    impl Environment for BTreeMap<String, String> {
+        fn var(&self, name: &str) -> Option<String> {
+            self.get(name).cloned()
+        }
+    }
+
+    fn cli(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).expect("valid CLI")
+    }
+
+    fn file(text: &str) -> FileConfig {
+        toml::from_str(text).expect("valid TOML")
+    }
+
+    fn env() -> EnvConfig {
+        EnvConfig {
+            openai_api_key: Some("test-key".to_string()),
+            ..EnvConfig::default()
+        }
+    }
+
+    #[test]
+    fn defaults_match_existing_behavior() {
+        let config = resolve(&cli(&["windy", "-p", "hello"]), vec![], env()).unwrap();
+
+        assert_eq!(config.provider, ProviderKind::Openai);
+        assert_eq!(config.max_iterations, 8);
+        assert_eq!(config.request_timeout_secs, 120);
+        assert_eq!(config.openai.base_url, DEFAULT_OPENAI_BASE_URL);
+        assert_eq!(config.openai.model, DEFAULT_OPENAI_MODEL);
+        assert_eq!(config.apfel.base_url, DEFAULT_APFEL_BASE_URL);
+        assert_eq!(config.apfel.model, DEFAULT_APFEL_MODEL);
+    }
+
+    #[test]
+    fn later_files_override_individual_fields() {
+        let user = file(
+            r#"
+            provider = "openai"
+            [agent]
+            max_iterations = 5
+            [providers.openai]
+            model = "user-model"
+            base_url = "https://user.example/v1"
+            "#,
+        );
+        let project = file(
+            r#"
+            provider = "apfel"
+            [providers.apfel]
+            model = "project-model"
+            "#,
+        );
+
+        let config = resolve(&cli(&["windy", "-p", "hello"]), vec![user, project], env()).unwrap();
+
+        assert_eq!(config.provider, ProviderKind::Apfel);
+        assert_eq!(config.max_iterations, 5);
+        assert_eq!(config.openai.base_url, "https://user.example/v1");
+        assert_eq!(config.apfel.model, "project-model");
+        assert_eq!(config.apfel.base_url, DEFAULT_APFEL_BASE_URL);
+    }
+
+    #[test]
+    fn cli_and_generic_env_have_the_expected_priority() {
+        let file = file(
+            r#"
+            provider = "openai"
+            [agent]
+            max_iterations = 3
+            [gateway]
+            request_timeout_secs = 30
+            [providers.apfel]
+            model = "file-model"
+            base_url = "http://file/v1"
+            "#,
+        );
+        let env = EnvConfig {
+            provider: Some(ProviderKind::Apfel),
+            model: Some("env-model".to_string()),
+            base_url: Some("http://env/v1".to_string()),
+            max_iterations: Some(6),
+            request_timeout_secs: Some(60),
+            apfel: ProviderOverrides {
+                model: Some("legacy-model".to_string()),
+                base_url: Some("http://legacy/v1".to_string()),
+            },
+            ..env()
+        };
+        let cli = cli(&[
+            "windy",
+            "--provider",
+            "apfel",
+            "--model",
+            "cli-model",
+            "--base-url",
+            "http://cli/v1",
+            "--max-iterations",
+            "9",
+            "--request-timeout-secs",
+            "90",
+            "-p",
+            "hello",
+        ]);
+
+        let config = resolve(&cli, vec![file], env).unwrap();
+        let provider = config.provider_config();
+
+        assert_eq!(provider.model, "cli-model");
+        assert_eq!(provider.base_url, "http://cli/v1");
+        assert_eq!(config.max_iterations, 9);
+        assert_eq!(config.request_timeout_secs, 90);
+        assert!(provider.api_key.is_none());
+    }
+
+    #[test]
+    fn legacy_env_overrides_selected_provider_file() {
+        let file = file(
+            r#"
+            provider = "apfel"
+            [providers.apfel]
+            model = "file-model"
+            "#,
+        );
+        let env = EnvConfig {
+            apfel: ProviderOverrides {
+                model: Some("legacy-model".to_string()),
+                base_url: Some("http://legacy/v1".to_string()),
+            },
+            ..env()
+        };
+
+        let config = resolve(&cli(&["windy", "-p", "hello"]), vec![file], env).unwrap();
+        let provider = config.provider_config();
+
+        assert_eq!(provider.model, "legacy-model");
+        assert_eq!(provider.base_url, "http://legacy/v1");
+    }
+
+    #[test]
+    fn generic_env_and_cli_provider_override_lower_priority_sources() {
+        let file = file("[providers.apfel]\nmodel = \"file-model\"");
+        let env = EnvConfig {
+            provider: Some(ProviderKind::Openai),
+            model: Some("generic-model".to_string()),
+            apfel: ProviderOverrides {
+                model: Some("legacy-model".to_string()),
+                base_url: None,
+            },
+            ..env()
+        };
+
+        let config = resolve(
+            &cli(&["windy", "--provider", "apfel", "-p", "hello"]),
+            vec![file],
+            env,
+        )
+        .unwrap();
+
+        assert_eq!(config.provider, ProviderKind::Apfel);
+        assert_eq!(config.apfel.model, "generic-model");
+    }
+
+    #[test]
+    fn env_parser_supports_generic_and_legacy_variables() {
+        let env = BTreeMap::from([
+            ("WINDY_PROVIDER".to_string(), "apfel".to_string()),
+            ("WINDY_MODEL".to_string(), "generic".to_string()),
+            ("WINDY_MAX_ITERATIONS".to_string(), "11".to_string()),
+            ("APFEL_MODEL".to_string(), "legacy".to_string()),
+        ]);
+
+        let config = EnvConfig::read(&env).unwrap();
+
+        assert_eq!(config.provider, Some(ProviderKind::Apfel));
+        assert_eq!(config.model.as_deref(), Some("generic"));
+        assert_eq!(config.max_iterations, Some(11));
+        assert_eq!(config.apfel.model.as_deref(), Some("legacy"));
+    }
+
+    #[test]
+    fn invalid_env_number_names_the_variable() {
+        let env = BTreeMap::from([("WINDY_REQUEST_TIMEOUT_SECS".to_string(), "soon".to_string())]);
+
+        let err = EnvConfig::read(&env)
+            .err()
+            .expect("expected error")
+            .to_string();
+
+        assert!(err.contains("WINDY_REQUEST_TIMEOUT_SECS=soon"));
+    }
+
+    #[test]
+    fn explicit_config_replaces_discovered_files() {
+        let cli = cli(&["windy", "--config", "custom.toml", "-p", "hello"]);
+        let env = BTreeMap::from([("HOME".to_string(), "/home/test".to_string())]);
+
+        assert_eq!(
+            config_paths(&cli, Path::new("/work"), &env),
+            vec![(PathBuf::from("custom.toml"), true)]
+        );
+    }
+
+    #[test]
+    fn discovers_xdg_user_config_before_project_config() {
+        let env = BTreeMap::from([("XDG_CONFIG_HOME".to_string(), "/xdg".to_string())]);
+
+        assert_eq!(
+            config_paths(&cli(&["windy", "-p", "hello"]), Path::new("/work"), &env),
+            vec![
+                (PathBuf::from("/xdg/windy/config.toml"), false),
+                (PathBuf::from("/work/.windy/config.toml"), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_zero_limits_and_empty_provider_settings() {
+        let zero_iterations = file("[agent]\nmax_iterations = 0");
+        let err = resolve(
+            &cli(&["windy", "-p", "hello"]),
+            vec![zero_iterations],
+            env(),
+        )
+        .err()
+        .expect("expected error")
+        .to_string();
+        assert!(err.contains("max_iterations"));
+
+        let empty_model = file("[providers.openai]\nmodel = \"\"");
+        let err = resolve(&cli(&["windy", "-p", "hello"]), vec![empty_model], env())
+            .err()
+            .expect("expected error")
+            .to_string();
+        assert!(err.contains("providers.openai.model"));
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_api_keys_in_files() {
+        let unknown = toml::from_str::<FileConfig>("unknown = true")
+            .err()
+            .expect("expected error");
+        assert!(unknown.to_string().contains("unknown"));
+
+        let api_key =
+            toml::from_str::<FileConfig>("[providers.openai]\napi_key = \"must-not-be-accepted\"")
+                .err()
+                .expect("expected error");
+        assert!(api_key.to_string().contains("api_key"));
+
+        let message = ConfigError::Parse {
+            path: PathBuf::from("config.toml"),
+            source: api_key,
+        }
+        .to_string();
+        assert!(!message.contains("must-not-be-accepted"));
+    }
+
+    #[test]
+    fn api_key_is_required_only_for_openai() {
+        let err = resolve(
+            &cli(&["windy", "-p", "hello"]),
+            vec![],
+            EnvConfig::default(),
+        )
+        .err()
+        .expect("expected error");
+        assert!(matches!(err, ConfigError::MissingApiKey));
+
+        let apfel = file("provider = \"apfel\"");
+        resolve(
+            &cli(&["windy", "-p", "hello"]),
+            vec![apfel],
+            EnvConfig::default(),
+        )
+        .unwrap();
+    }
+}

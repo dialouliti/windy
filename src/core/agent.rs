@@ -3,30 +3,30 @@ use thiserror::Error;
 use crate::core::context::History;
 use crate::core::gateway::{ChatRequest, GatewayError, Provider};
 
-const MAX_ITERATIONS: usize = 8;
-
 #[derive(Debug, Error)]
 pub enum AgentError {
     #[error("gateway error: {0}")]
     Gateway(#[from] GatewayError),
     #[error("model returned an empty response")]
     EmptyResponse,
-    #[error("agent did not finish within {MAX_ITERATIONS} iterations")]
-    MaxIterations,
+    #[error("agent did not finish within {max_iterations} iterations")]
+    MaxIterations { max_iterations: usize },
 }
 
 pub struct Agent<P: Provider> {
     provider: P,
     model: String,
     history: History,
+    max_iterations: usize,
 }
 
 impl<P: Provider> Agent<P> {
-    pub fn new(provider: P, model: String, system_prompt: String) -> Self {
+    pub fn new(provider: P, model: String, system_prompt: String, max_iterations: usize) -> Self {
         Self {
             provider,
             model,
             history: History::new(system_prompt),
+            max_iterations,
         }
     }
 
@@ -36,7 +36,7 @@ impl<P: Provider> Agent<P> {
         // Цикл пока всегда завершается на первой итерации; повторы появятся
         // с подключением tools (модель запросила вызов → продолжаем).
         #[allow(clippy::never_loop)]
-        for _ in 0..MAX_ITERATIONS {
+        for _ in 0..self.max_iterations {
             let request = ChatRequest {
                 model: self.model.clone(),
                 messages: self.history.messages(),
@@ -51,6 +51,8 @@ impl<P: Provider> Agent<P> {
             return Ok(text.to_string());
         }
 
-        Err(AgentError::MaxIterations)
+        Err(AgentError::MaxIterations {
+            max_iterations: self.max_iterations,
+        })
     }
 }

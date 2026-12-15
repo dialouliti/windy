@@ -6,11 +6,12 @@
 
 ## Текущее состояние
 
-- Cargo-пакет `windy`, edition 2024. Зависимости: `tokio`, `reqwest` (rustls), `serde`/`serde_json`, `thiserror`.
+- Cargo-пакет `windy`, edition 2024. Зависимости: `tokio`, `reqwest` (rustls), `serde`/`serde_json`, `thiserror`, `clap`, `toml`.
 - `src/main.rs` — тонкая точка входа: делегирует в `cli::run()`.
-- `src/cli/` — разбор `-p <текст>` (аргументы после `-p` склеиваются в одну строку), запуск tokio-runtime (current_thread) и агентского цикла; ответ модели печатается в stdout. Без флага выводит usage и возвращает код `2`, при ошибках — код `1`.
-- `src/core/agent.rs` — минимальный agent loop без инструментов: `Agent<P: Provider>` держит историю (`src/core/context.rs`, `History`: системный промпт + сообщения), вызывает модель и завершается после первого текстового ответа (лимит — `MAX_ITERATIONS` = 8).
-- `src/core/gateway/` — model gateway: трейт `Provider`, OpenAI-совместимый провайдер (`OpenAiProvider`, формат `/chat/completions`). Конфиги: `OpenAiConfig::from_env()` (`OPENAI_API_KEY` обязательная, опциональные `OPENAI_BASE_URL`/`OPENAI_MODEL`) и `OpenAiConfig::apfel()` (локальный сервер `http://127.0.0.1:11434/v1`, модель `apple-foundationmodel`, без ключа; переопределяется `APFEL_BASE_URL`/`APFEL_MODEL`). Выбор провайдера — `provider_from_env()` по `WINDY_PROVIDER` (`openai` | `apfel`, дефолт `openai`). Smoke-проверка: `WINDY_PROVIDER=apfel cargo run --example gateway_smoke`.
+- `src/cli/` — разбор аргументов через `clap`, загрузка TOML/env/CLI-конфигурации (`src/cli/config.rs`), запуск tokio-runtime (current_thread) и агентского цикла. Аргументы после `-p` склеиваются в одну строку; опции указываются перед `-p`. Ответ модели печатается в stdout. Коды выхода: `0` — успех, `1` — ошибка конфигурации/выполнения, `2` — неверные CLI-аргументы.
+- Конфигурация: `.windy/config.toml` проекта переопределяет `~/.config/windy/config.toml` (или `$XDG_CONFIG_HOME/windy/config.toml`), затем применяются env и CLI. Явный `--config` заменяет автоматические файлы. Полная схема и приоритеты описаны в `docs/mvp.md`. `OPENAI_API_KEY` поддерживается только через env.
+- `src/core/agent.rs` — минимальный agent loop без инструментов: `Agent<P: Provider>` держит историю (`src/core/context.rs`, `History`: системный промпт + сообщения), вызывает модель и завершается после первого текстового ответа. Лимит итераций передаётся в `Agent::new()`, по умолчанию 8.
+- `src/core/gateway/` — model gateway: трейт `Provider`, OpenAI-совместимый провайдер (`OpenAiProvider`, формат `/chat/completions`). Gateway получает готовый `OpenAiConfig` и не читает env; HTTP-таймаут по умолчанию 120 секунд. Провайдеры `openai` и `apfel` выбираются в CLI. Smoke-проверка apfel: `cargo run --example gateway_smoke`.
 
 ## Структура проекта
 

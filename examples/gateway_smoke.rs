@@ -4,11 +4,19 @@
 #[path = "../src/core/mod.rs"]
 mod core;
 
-use crate::core::gateway::{ChatRequest, Message, Provider, provider_from_env};
+use std::time::Duration;
+
+use crate::core::gateway::{ChatRequest, Message, OpenAiConfig, OpenAiProvider, Provider};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let provider = provider_from_env().expect("provider");
+    let provider = OpenAiProvider::new(OpenAiConfig {
+        api_key: None,
+        base_url: "http://127.0.0.1:11434/v1".to_string(),
+        model: "apple-foundationmodel".to_string(),
+        request_timeout: Duration::from_secs(120),
+    })
+    .expect("provider");
     let request = ChatRequest {
         model: provider.model().to_string(),
         messages: vec![Message::user("Ответь одним словом: работает?")],
