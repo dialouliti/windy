@@ -4,7 +4,11 @@ use std::{path::PathBuf, process::ExitCode};
 
 use clap::Parser;
 
-use crate::core::{agent::Agent, gateway::OpenAiProvider};
+use crate::core::{
+    agent::Agent,
+    events::{AgentId, AgentIdentity, EventBus, SessionId},
+    gateway::OpenAiProvider,
+};
 use crate::tools::ToolRegistry;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are windy, a headless CLI coding agent. Answer concisely.";
@@ -22,6 +26,8 @@ struct Cli {
     max_iterations: Option<usize>,
     #[arg(long)]
     request_timeout_secs: Option<u64>,
+    #[arg(long)]
+    event_buffer_size: Option<usize>,
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     #[arg(short = 'p', value_name = "TEXT", required = true, num_args = 1.., allow_hyphen_values = true)]
@@ -82,6 +88,13 @@ async fn run_inner(prompt: &str, config: &config::ResolvedConfig) -> ExitCode {
         }
     };
 
+    let events = match EventBus::with_capacity(config.event_buffer_size()) {
+        Ok(events) => events,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let model = provider.model().to_string();
     let mut agent = Agent::new(
         provider,
@@ -89,6 +102,8 @@ async fn run_inner(prompt: &str, config: &config::ResolvedConfig) -> ExitCode {
         DEFAULT_SYSTEM_PROMPT.to_string(),
         ToolRegistry::new(),
         config.max_iterations(),
+        events,
+        AgentIdentity::new(AgentId::generate(), SessionId::generate()),
     );
 
     match agent.run(prompt).await {

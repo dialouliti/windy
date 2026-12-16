@@ -10,7 +10,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use super::Cli;
-use crate::core::gateway::OpenAiConfig;
+use crate::core::{events::DEFAULT_EVENT_BUFFER_SIZE, gateway::OpenAiConfig};
 
 const DEFAULT_MAX_ITERATIONS: usize = 8;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
@@ -80,6 +80,7 @@ pub struct ResolvedConfig {
     provider: ProviderKind,
     max_iterations: usize,
     request_timeout_secs: u64,
+    event_buffer_size: usize,
     openai: ProviderSettings,
     apfel: ProviderSettings,
     openai_api_key: Option<String>,
@@ -91,6 +92,7 @@ impl Default for ResolvedConfig {
             provider: ProviderKind::Openai,
             max_iterations: DEFAULT_MAX_ITERATIONS,
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+            event_buffer_size: DEFAULT_EVENT_BUFFER_SIZE,
             openai: ProviderSettings {
                 base_url: DEFAULT_OPENAI_BASE_URL.to_string(),
                 model: DEFAULT_OPENAI_MODEL.to_string(),
@@ -107,6 +109,10 @@ impl Default for ResolvedConfig {
 impl ResolvedConfig {
     pub fn max_iterations(&self) -> usize {
         self.max_iterations
+    }
+
+    pub fn event_buffer_size(&self) -> usize {
+        self.event_buffer_size
     }
 
     pub fn provider_config(&self) -> OpenAiConfig {
@@ -143,6 +149,11 @@ impl ResolvedConfig {
                 "gateway.request_timeout_secs must be greater than zero".to_string(),
             ));
         }
+        if self.event_buffer_size == 0 {
+            return Err(ConfigError::Invalid(
+                "events.buffer_size must be greater than zero".to_string(),
+            ));
+        }
         for (name, settings) in [("openai", &self.openai), ("apfel", &self.apfel)] {
             if settings.model.trim().is_empty() {
                 return Err(ConfigError::Invalid(format!(
@@ -165,6 +176,7 @@ struct FileConfig {
     provider: Option<ProviderKind>,
     agent: AgentOverrides,
     gateway: GatewayOverrides,
+    events: EventOverrides,
     providers: ProvidersOverrides,
 }
 
@@ -178,6 +190,9 @@ impl FileConfig {
         }
         if let Some(request_timeout_secs) = self.gateway.request_timeout_secs {
             config.request_timeout_secs = request_timeout_secs;
+        }
+        if let Some(buffer_size) = self.events.buffer_size {
+            config.event_buffer_size = buffer_size;
         }
         self.providers.openai.apply(&mut config.openai);
         self.providers.apfel.apply(&mut config.apfel);
@@ -194,6 +209,12 @@ struct AgentOverrides {
 #[serde(default, deny_unknown_fields)]
 struct GatewayOverrides {
     request_timeout_secs: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct EventOverrides {
+    buffer_size: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -228,6 +249,7 @@ struct EnvConfig {
     base_url: Option<String>,
     max_iterations: Option<usize>,
     request_timeout_secs: Option<u64>,
+    event_buffer_size: Option<usize>,
     openai: ProviderOverrides,
     apfel: ProviderOverrides,
     openai_api_key: Option<String>,
@@ -241,6 +263,7 @@ impl EnvConfig {
             base_url: env.var("WINDY_BASE_URL"),
             max_iterations: parse_env(env, "WINDY_MAX_ITERATIONS")?,
             request_timeout_secs: parse_env(env, "WINDY_REQUEST_TIMEOUT_SECS")?,
+            event_buffer_size: parse_env(env, "WINDY_EVENT_BUFFER_SIZE")?,
             openai: ProviderOverrides {
                 base_url: env.var("OPENAI_BASE_URL"),
                 model: env.var("OPENAI_MODEL"),
@@ -377,11 +400,17 @@ fn resolve(
     if let Some(request_timeout_secs) = env.request_timeout_secs {
         config.request_timeout_secs = request_timeout_secs;
     }
+    if let Some(event_buffer_size) = env.event_buffer_size {
+        config.event_buffer_size = event_buffer_size;
+    }
     if let Some(max_iterations) = cli.max_iterations {
         config.max_iterations = max_iterations;
     }
     if let Some(request_timeout_secs) = cli.request_timeout_secs {
         config.request_timeout_secs = request_timeout_secs;
+    }
+    if let Some(event_buffer_size) = cli.event_buffer_size {
+        config.event_buffer_size = event_buffer_size;
     }
 
     config.validate()?;
@@ -428,6 +457,7 @@ mod tests {
         assert_eq!(config.provider, ProviderKind::Openai);
         assert_eq!(config.max_iterations, 8);
         assert_eq!(config.request_timeout_secs, 120);
+        assert_eq!(config.event_buffer_size, DEFAULT_EVENT_BUFFER_SIZE);
         assert_eq!(config.openai.base_url, DEFAULT_OPENAI_BASE_URL);
         assert_eq!(config.openai.model, DEFAULT_OPENAI_MODEL);
         assert_eq!(config.apfel.base_url, DEFAULT_APFEL_BASE_URL);
@@ -472,6 +502,8 @@ mod tests {
             max_iterations = 3
             [gateway]
             request_timeout_secs = 30
+            [events]
+            buffer_size = 32
             [providers.apfel]
             model = "file-model"
             base_url = "http://file/v1"
@@ -483,6 +515,7 @@ mod tests {
             base_url: Some("http://env/v1".to_string()),
             max_iterations: Some(6),
             request_timeout_secs: Some(60),
+            event_buffer_size: Some(64),
             apfel: ProviderOverrides {
                 model: Some("legacy-model".to_string()),
                 base_url: Some("http://legacy/v1".to_string()),
@@ -501,6 +534,8 @@ mod tests {
             "9",
             "--request-timeout-secs",
             "90",
+            "--event-buffer-size",
+            "128",
             "-p",
             "hello",
         ]);
@@ -512,6 +547,7 @@ mod tests {
         assert_eq!(provider.base_url, "http://cli/v1");
         assert_eq!(config.max_iterations, 9);
         assert_eq!(config.request_timeout_secs, 90);
+        assert_eq!(config.event_buffer_size, 128);
         assert!(provider.api_key.is_none());
     }
 
@@ -569,6 +605,7 @@ mod tests {
             ("WINDY_PROVIDER".to_string(), "apfel".to_string()),
             ("WINDY_MODEL".to_string(), "generic".to_string()),
             ("WINDY_MAX_ITERATIONS".to_string(), "11".to_string()),
+            ("WINDY_EVENT_BUFFER_SIZE".to_string(), "128".to_string()),
             ("APFEL_MODEL".to_string(), "legacy".to_string()),
         ]);
 
@@ -577,6 +614,7 @@ mod tests {
         assert_eq!(config.provider, Some(ProviderKind::Apfel));
         assert_eq!(config.model.as_deref(), Some("generic"));
         assert_eq!(config.max_iterations, Some(11));
+        assert_eq!(config.event_buffer_size, Some(128));
         assert_eq!(config.apfel.model.as_deref(), Some("legacy"));
     }
 
@@ -628,6 +666,17 @@ mod tests {
         .expect("expected error")
         .to_string();
         assert!(err.contains("max_iterations"));
+
+        let zero_event_buffer = file("[events]\nbuffer_size = 0");
+        let err = resolve(
+            &cli(&["windy", "-p", "hello"]),
+            vec![zero_event_buffer],
+            env(),
+        )
+        .err()
+        .expect("expected error")
+        .to_string();
+        assert!(err.contains("events.buffer_size"));
 
         let empty_model = file("[providers.openai]\nmodel = \"\"");
         let err = resolve(&cli(&["windy", "-p", "hello"]), vec![empty_model], env())

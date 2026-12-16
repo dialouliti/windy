@@ -74,6 +74,57 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ChatChunk {
+    #[serde(default)]
+    pub choices: Vec<StreamChoice>,
+    #[serde(default)]
+    pub usage: Option<Usage>,
+}
+
+impl ChatChunk {
+    pub fn text(&self) -> Option<&str> {
+        self.choices
+            .first()
+            .and_then(|choice| choice.delta.content.as_deref())
+            .filter(|text| !text.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct StreamChoice {
+    pub delta: MessageDelta,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MessageDelta {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ToolCallDelta {
+    pub index: usize,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(rename = "type", default)]
+    pub kind: Option<ToolCallKind>,
+    #[serde(default)]
+    pub function: Option<FunctionCallDelta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FunctionCallDelta {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub arguments: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatRequest {
     pub model: String,
@@ -107,8 +158,105 @@ pub struct Choice {
     pub finish_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[allow(dead_code)] // читается контекст-менеджером при учёте бюджета токенов
+#[derive(Default)]
+pub(crate) struct ChatResponseBuilder {
+    content: String,
+    has_content: bool,
+    has_choice: bool,
+    tool_calls: std::collections::BTreeMap<usize, ToolCallBuilder>,
+    finish_reason: Option<String>,
+    usage: Option<Usage>,
+}
+
+impl ChatResponseBuilder {
+    pub(crate) fn push(&mut self, chunk: ChatChunk) {
+        if chunk.usage.is_some() {
+            self.usage = chunk.usage;
+        }
+        let Some(choice) = chunk.choices.into_iter().next() else {
+            return;
+        };
+        self.has_choice = true;
+        if let Some(content) = choice.delta.content {
+            self.has_content = true;
+            self.content.push_str(&content);
+        }
+        if let Some(tool_calls) = choice.delta.tool_calls {
+            for call in tool_calls {
+                self.tool_calls.entry(call.index).or_default().push(call);
+            }
+        }
+        if choice.finish_reason.is_some() {
+            self.finish_reason = choice.finish_reason;
+        }
+    }
+
+    pub(crate) fn finish(self) -> ChatResponse {
+        let choices = if self.has_choice {
+            let message = Message {
+                role: Role::Assistant,
+                content: self.has_content.then_some(self.content),
+                tool_calls: (!self.tool_calls.is_empty()).then(|| {
+                    self.tool_calls
+                        .into_values()
+                        .map(ToolCallBuilder::finish)
+                        .collect()
+                }),
+                tool_call_id: None,
+            };
+            vec![Choice {
+                message,
+                finish_reason: self.finish_reason,
+            }]
+        } else {
+            vec![]
+        };
+        ChatResponse {
+            choices,
+            usage: self.usage,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ToolCallBuilder {
+    id: Option<String>,
+    kind: Option<ToolCallKind>,
+    name: String,
+    arguments: String,
+}
+
+impl ToolCallBuilder {
+    fn push(&mut self, delta: ToolCallDelta) {
+        if self.id.is_none() && delta.id.is_some() {
+            self.id = delta.id;
+        }
+        if delta.kind.is_some() {
+            self.kind = delta.kind;
+        }
+        if let Some(function) = delta.function {
+            if let Some(name) = function.name {
+                self.name.push_str(&name);
+            }
+            if let Some(arguments) = function.arguments {
+                self.arguments.push_str(&arguments);
+            }
+        }
+    }
+
+    fn finish(self) -> ToolCall {
+        ToolCall {
+            id: self.id.unwrap_or_default(),
+            kind: self.kind.unwrap_or(ToolCallKind::Function),
+            function: FunctionCall {
+                name: self.name,
+                arguments: self.arguments,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
@@ -215,5 +363,62 @@ mod tests {
                 "tool_call_id": "call-1"
             })
         );
+    }
+
+    #[test]
+    fn builds_text_response_and_preserves_usage_only_chunk() {
+        let mut response = ChatResponseBuilder::default();
+        for chunk in [
+            json!({"choices": [{"delta": {"content": "hel"}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"content": "lo"}, "finish_reason": "stop"}]}),
+            json!({
+                "choices": [],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+            }),
+        ] {
+            response.push(serde_json::from_value(chunk).unwrap());
+        }
+
+        let response = response.finish();
+        assert_eq!(response.text(), Some("hello"));
+        assert_eq!(response.choices[0].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(response.usage.unwrap().total_tokens, 5);
+    }
+
+    #[test]
+    fn builds_streamed_tool_calls_by_index() {
+        let mut response = ChatResponseBuilder::default();
+        for chunk in [
+            json!({"choices": [{"delta": {"tool_calls": [
+                {
+                    "index": 1,
+                    "id": "call-2",
+                    "type": "function",
+                    "function": {"name": "second", "arguments": "{\"value\":"}
+                },
+                {
+                    "index": 0,
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "ec", "arguments": "{\"text\":"}
+                }
+            ]}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"name": "ho", "arguments": "\"hi\"}"}},
+                {"index": 1, "function": {"arguments": "2}"}}
+            ]}, "finish_reason": "tool_calls"}]}),
+        ] {
+            response.push(serde_json::from_value(chunk).unwrap());
+        }
+
+        let response = response.finish();
+        let calls = response.choices[0].message.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call-1");
+        assert_eq!(calls[0].function.name, "echo");
+        assert_eq!(calls[0].function.arguments, "{\"text\":\"hi\"}");
+        assert_eq!(calls[1].id, "call-2");
+        assert_eq!(calls[1].function.name, "second");
+        assert_eq!(calls[1].function.arguments, "{\"value\":2}");
     }
 }

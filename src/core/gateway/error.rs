@@ -10,4 +10,6 @@ pub enum GatewayError {
     Api { status: u16, body: String },
     #[error("failed to parse provider response: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("invalid provider stream: {0}")]
+    InvalidStream(String),
 }

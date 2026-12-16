@@ -1,7 +1,9 @@
+use futures_util::StreamExt;
 use thiserror::Error;
 
 use crate::core::context::History;
-use crate::core::gateway::{ChatRequest, GatewayError, Provider};
+use crate::core::events::{AgentEvent, AgentEventKind, AgentIdentity, EventBus};
+use crate::core::gateway::{ChatRequest, ChatResponseBuilder, GatewayError, Provider};
 use crate::tools::ToolRegistry;
 
 #[derive(Debug, Error)]
@@ -20,6 +22,9 @@ pub struct Agent<P: Provider> {
     history: History,
     tools: ToolRegistry,
     max_iterations: usize,
+    events: EventBus,
+    identity: AgentIdentity,
+    sequence: u64,
 }
 
 impl<P: Provider> Agent<P> {
@@ -29,6 +34,8 @@ impl<P: Provider> Agent<P> {
         system_prompt: String,
         tools: ToolRegistry,
         max_iterations: usize,
+        events: EventBus,
+        identity: AgentIdentity,
     ) -> Self {
         Self {
             provider,
@@ -36,26 +43,64 @@ impl<P: Provider> Agent<P> {
             history: History::new(system_prompt),
             tools,
             max_iterations,
+            events,
+            identity,
+            sequence: 0,
         }
     }
 
     pub async fn run(&mut self, prompt: &str) -> Result<String, AgentError> {
         self.history.push_user(prompt);
+        self.emit(AgentEventKind::AgentStarted);
 
-        for _ in 0..self.max_iterations {
+        match self.run_inner().await {
+            Ok(response) => {
+                self.emit(AgentEventKind::AgentCompleted {
+                    response: response.clone(),
+                });
+                Ok(response)
+            }
+            Err(error) => {
+                self.emit(AgentEventKind::AgentFailed {
+                    error: error.to_string(),
+                });
+                Err(error)
+            }
+        }
+    }
+
+    async fn run_inner(&mut self) -> Result<String, AgentError> {
+        for iteration in 1..=self.max_iterations {
+            self.emit(AgentEventKind::IterationStarted { iteration });
             let request = ChatRequest {
                 model: self.model.clone(),
                 messages: self.history.messages(),
                 temperature: None,
                 tools: self.tools.definitions(),
             };
-            let response = self.provider.chat(&request).await?;
+            let mut stream = self.provider.chat_stream(&request).await?;
+            let mut response = ChatResponseBuilder::default();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                if let Some(text) = chunk.text() {
+                    self.emit(AgentEventKind::ResponseDelta {
+                        text: text.to_string(),
+                    });
+                }
+                response.push(chunk);
+            }
+
+            let response = response.finish();
             let message = response
                 .choices
                 .into_iter()
                 .next()
                 .ok_or(AgentError::EmptyResponse)?
                 .message;
+            self.emit(AgentEventKind::ModelResponseCompleted {
+                message: message.clone(),
+                usage: response.usage,
+            });
 
             if message.tool_calls.as_ref().is_none_or(Vec::is_empty) {
                 let text = message.content.ok_or(AgentError::EmptyResponse)?;
@@ -66,10 +111,15 @@ impl<P: Provider> Agent<P> {
             let tool_calls = message.tool_calls.clone().unwrap_or_default();
             self.history.push_assistant_message(message);
             for call in tool_calls {
+                self.emit(AgentEventKind::ToolCallStarted { call: call.clone() });
                 let result = self
                     .tools
                     .execute(&call.function.name, &call.function.arguments)
                     .await;
+                self.emit(AgentEventKind::ToolCallFinished {
+                    call_id: call.id.clone(),
+                    result: result.clone(),
+                });
                 self.history.push_tool(call.id, result.into_model_content());
             }
         }
@@ -77,6 +127,16 @@ impl<P: Provider> Agent<P> {
         Err(AgentError::MaxIterations {
             max_iterations: self.max_iterations,
         })
+    }
+
+    fn emit(&mut self, kind: AgentEventKind) {
+        self.sequence += 1;
+        self.events.publish(AgentEvent::new(
+            self.identity.agent_id.clone(),
+            self.identity.session_id.clone(),
+            self.sequence,
+            kind,
+        ));
     }
 }
 
@@ -90,14 +150,19 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::core::events::{AgentId, SessionId};
     use crate::core::gateway::{
-        ChatResponse, Choice, FunctionCall, Message, Role, ToolCall, ToolCallKind,
+        ChatChunk, ChatResponse, ChatStream, Choice, FunctionCall, FunctionCallDelta, Message,
+        MessageDelta, Role, StreamChoice, ToolCall, ToolCallDelta, ToolCallKind,
     };
     use crate::tools::{Tool, ToolError, ToolFuture, ToolSpec};
 
+    type ScriptedChunks = Vec<Result<ChatChunk, GatewayError>>;
+    type ScriptedStream = Result<ScriptedChunks, GatewayError>;
+
     #[derive(Default)]
     struct ProviderState {
-        responses: VecDeque<ChatResponse>,
+        responses: VecDeque<ScriptedStream>,
         requests: Vec<ChatRequest>,
     }
 
@@ -107,6 +172,15 @@ mod tests {
 
     impl ScriptedProvider {
         fn new(responses: Vec<ChatResponse>) -> (Self, Arc<Mutex<ProviderState>>) {
+            Self::from_streams(
+                responses
+                    .into_iter()
+                    .map(|response| Ok(response_chunks(response)))
+                    .collect(),
+            )
+        }
+
+        fn from_streams(responses: Vec<ScriptedStream>) -> (Self, Arc<Mutex<ProviderState>>) {
             let state = Arc::new(Mutex::new(ProviderState {
                 responses: responses.into(),
                 requests: vec![],
@@ -121,14 +195,14 @@ mod tests {
     }
 
     impl Provider for ScriptedProvider {
-        async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse, GatewayError> {
+        async fn chat_stream(&self, request: &ChatRequest) -> Result<ChatStream, GatewayError> {
             let mut state = self.state.lock().unwrap();
             state.requests.push(request.clone());
-            let response = state
+            let chunks = state
                 .responses
                 .pop_front()
-                .expect("unexpected chat request");
-            Ok(response)
+                .expect("unexpected chat request")?;
+            Ok(Box::pin(futures_util::stream::iter(chunks)))
         }
     }
 
@@ -178,8 +252,53 @@ mod tests {
         }
     }
 
+    fn response_chunks(response: ChatResponse) -> ScriptedChunks {
+        let choices = response
+            .choices
+            .into_iter()
+            .map(|choice| StreamChoice {
+                delta: MessageDelta {
+                    content: choice.message.content,
+                    tool_calls: choice.message.tool_calls.map(|calls| {
+                        calls
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, call)| ToolCallDelta {
+                                index,
+                                id: Some(call.id),
+                                kind: Some(call.kind),
+                                function: Some(FunctionCallDelta {
+                                    name: Some(call.function.name),
+                                    arguments: Some(call.function.arguments),
+                                }),
+                            })
+                            .collect()
+                    }),
+                },
+                finish_reason: choice.finish_reason,
+            })
+            .collect();
+        vec![Ok(ChatChunk {
+            choices,
+            usage: response.usage,
+        })]
+    }
+
     fn text_response(text: &str) -> ChatResponse {
         response(Message::assistant(text))
+    }
+
+    fn text_chunk(text: &str) -> ChatChunk {
+        ChatChunk {
+            choices: vec![StreamChoice {
+                delta: MessageDelta {
+                    content: Some(text.to_string()),
+                    tool_calls: None,
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+        }
     }
 
     fn call(id: &str, name: &str, arguments: &str) -> ToolCall {
@@ -207,13 +326,29 @@ mod tests {
         tools: ToolRegistry,
         max_iterations: usize,
     ) -> Agent<ScriptedProvider> {
-        Agent::new(
+        agent_with_events(provider, tools, max_iterations).0
+    }
+
+    fn agent_with_events(
+        provider: ScriptedProvider,
+        tools: ToolRegistry,
+        max_iterations: usize,
+    ) -> (
+        Agent<ScriptedProvider>,
+        tokio::sync::broadcast::Receiver<AgentEvent>,
+    ) {
+        let events = EventBus::new();
+        let receiver = events.subscribe();
+        let agent = Agent::new(
             provider,
             "test-model".to_string(),
             "system".to_string(),
             tools,
             max_iterations,
-        )
+            events,
+            AgentIdentity::new(AgentId::from("agent-1"), SessionId::from("session-1")),
+        );
+        (agent, receiver)
     }
 
     async fn single_call_error(
@@ -401,5 +536,131 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, AgentError::EmptyResponse));
+    }
+
+    #[tokio::test]
+    async fn publishes_ordered_text_delta_and_completion_events() {
+        let (provider, _) = ScriptedProvider::from_streams(vec![Ok(vec![
+            Ok(text_chunk("hel")),
+            Ok(text_chunk("lo")),
+        ])]);
+        let (mut agent, mut events) = agent_with_events(provider, ToolRegistry::new(), 8);
+
+        assert_eq!(agent.run("prompt").await.unwrap(), "hello");
+
+        let mut received = Vec::new();
+        for _ in 0..6 {
+            received.push(events.recv().await.unwrap());
+        }
+        assert!(matches!(received[0].kind, AgentEventKind::AgentStarted));
+        assert!(matches!(
+            received[1].kind,
+            AgentEventKind::IterationStarted { iteration: 1 }
+        ));
+        assert!(matches!(
+            &received[2].kind,
+            AgentEventKind::ResponseDelta { text } if text == "hel"
+        ));
+        assert!(matches!(
+            &received[3].kind,
+            AgentEventKind::ResponseDelta { text } if text == "lo"
+        ));
+        assert!(matches!(
+            &received[4].kind,
+            AgentEventKind::ModelResponseCompleted { message, .. }
+                if message.content.as_deref() == Some("hello")
+        ));
+        assert!(matches!(
+            &received[5].kind,
+            AgentEventKind::AgentCompleted { response } if response == "hello"
+        ));
+        for (index, event) in received.iter().enumerate() {
+            assert_eq!(event.sequence, index as u64 + 1);
+            assert_eq!(event.agent_id, AgentId::from("agent-1"));
+            assert_eq!(event.session_id, SessionId::from("session-1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn publishes_tool_result_errors_as_completion_events() {
+        let (provider, _) = ScriptedProvider::new(vec![
+            calls_response(vec![call("call-1", "missing", "{}")]),
+            text_response("done"),
+        ]);
+        let (mut agent, mut events) = agent_with_events(provider, ToolRegistry::new(), 4);
+
+        agent.run("prompt").await.unwrap();
+
+        let mut tool_finished = None;
+        for _ in 0..8 {
+            let event = events.recv().await.unwrap();
+            if let AgentEventKind::ToolCallFinished { call_id, result } = event.kind {
+                tool_finished = Some((call_id, result));
+            }
+        }
+        let (call_id, result) = tool_finished.expect("tool completion event");
+        assert_eq!(call_id, "call-1");
+        assert!(result.is_error);
+        assert!(result.content.contains("unknown tool"));
+    }
+
+    #[tokio::test]
+    async fn publishes_gateway_failure_once() {
+        let (provider, _) = ScriptedProvider::from_streams(vec![Err(GatewayError::InvalidStream(
+            "broken stream".to_string(),
+        ))]);
+        let (mut agent, mut events) = agent_with_events(provider, ToolRegistry::new(), 4);
+
+        agent.run("prompt").await.unwrap_err();
+
+        events.recv().await.unwrap();
+        events.recv().await.unwrap();
+        let failed = events.recv().await.unwrap();
+        assert!(matches!(
+            failed.kind,
+            AgentEventKind::AgentFailed { error } if error.contains("broken stream")
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn fails_after_partial_delta_without_model_completion() {
+        let (provider, _) = ScriptedProvider::from_streams(vec![Ok(vec![
+            Ok(text_chunk("partial")),
+            Err(GatewayError::InvalidStream("connection lost".to_string())),
+        ])]);
+        let (mut agent, mut events) = agent_with_events(provider, ToolRegistry::new(), 4);
+
+        agent.run("prompt").await.unwrap_err();
+
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            received.push(events.recv().await.unwrap().kind);
+        }
+        assert!(matches!(received[2], AgentEventKind::ResponseDelta { .. }));
+        assert!(matches!(received[3], AgentEventKind::AgentFailed { .. }));
+        assert!(!received.iter().any(|event| matches!(
+            event,
+            AgentEventKind::ModelResponseCompleted { .. } | AgentEventKind::AgentCompleted { .. }
+        )));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn publishes_max_iterations_failure() {
+        let (provider, _) = ScriptedProvider::new(vec![
+            calls_response(vec![call("call-1", "missing", "{}")]),
+            calls_response(vec![call("call-2", "missing", "{}")]),
+        ]);
+        let (mut agent, mut events) = agent_with_events(provider, ToolRegistry::new(), 2);
+
+        let error = agent.run("prompt").await.unwrap_err();
+
+        assert!(matches!(error, AgentError::MaxIterations { .. }));
+        let mut last = events.recv().await.unwrap();
+        while let Ok(event) = events.try_recv() {
+            last = event;
+        }
+        assert!(matches!(last.kind, AgentEventKind::AgentFailed { .. }));
     }
 }
