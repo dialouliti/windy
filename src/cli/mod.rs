@@ -5,6 +5,7 @@ use std::{path::PathBuf, process::ExitCode};
 use clap::Parser;
 
 use crate::core::{agent::Agent, gateway::OpenAiProvider};
+use crate::tools::ToolRegistry;
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are windy, a headless CLI coding agent. Answer concisely.";
 
@@ -86,6 +87,7 @@ async fn run_inner(prompt: &str, config: &config::ResolvedConfig) -> ExitCode {
         provider,
         model,
         DEFAULT_SYSTEM_PROMPT.to_string(),
+        ToolRegistry::new(),
         config.max_iterations(),
     );
 

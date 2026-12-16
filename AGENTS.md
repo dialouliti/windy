@@ -10,18 +10,19 @@
 - `src/main.rs` — тонкая точка входа: делегирует в `cli::run()`.
 - `src/cli/` — разбор аргументов через `clap`, загрузка TOML/env/CLI-конфигурации (`src/cli/config.rs`), запуск tokio-runtime (current_thread) и агентского цикла. Аргументы после `-p` склеиваются в одну строку; опции указываются перед `-p`. Ответ модели печатается в stdout. Коды выхода: `0` — успех, `1` — ошибка конфигурации/выполнения, `2` — неверные CLI-аргументы.
 - Конфигурация: `.windy/config.toml` проекта переопределяет `~/.config/windy/config.toml` (или `$XDG_CONFIG_HOME/windy/config.toml`), затем применяются env и CLI. Явный `--config` заменяет автоматические файлы. Полная схема и приоритеты описаны в `docs/mvp.md`. `OPENAI_API_KEY` поддерживается только через env.
-- `src/core/agent.rs` — минимальный agent loop без инструментов: `Agent<P: Provider>` держит историю (`src/core/context.rs`, `History`: системный промпт + сообщения), вызывает модель и завершается после первого текстового ответа. Лимит итераций передаётся в `Agent::new()`, по умолчанию 8.
-- `src/core/gateway/` — model gateway: трейт `Provider`, OpenAI-совместимый провайдер (`OpenAiProvider`, формат `/chat/completions`). Gateway получает готовый `OpenAiConfig` и не читает env; HTTP-таймаут по умолчанию 120 секунд. Провайдеры `openai` и `apfel` выбираются в CLI. Smoke-проверка apfel: `cargo run --example gateway_smoke`.
+- `src/core/agent.rs` — agent loop с tool calls: `Agent<P: Provider>` держит историю (`src/core/context.rs`, `History`: системный промпт + сообщения), последовательно выполняет вызванные моделью инструменты, добавляет результаты в контекст и повторяет запрос до финального текстового ответа. Лимит итераций передаётся в `Agent::new()`, по умолчанию 8. Ошибки unknown tool / invalid JSON / выполнения возвращаются модели как результат tool call, без retry.
+- `src/core/gateway/` — model gateway: трейт `Provider`, OpenAI-совместимый провайдер (`OpenAiProvider`, формат `/chat/completions`), схемы инструментов и сообщения `assistant.tool_calls` / `role=tool`. Gateway получает готовый `OpenAiConfig` и не читает env; HTTP-таймаут по умолчанию 120 секунд. Провайдеры `openai` и `apfel` выбираются в CLI. Smoke-проверка apfel: `cargo run --example gateway_smoke`.
+- `src/tools/` — минимальный Tool runtime: асинхронный трейт `Tool`, `ToolRegistry`, JSON-схемы параметров и структурированный `ToolResult`. Конкретные инструменты ещё не подключены, CLI передаёт пустой реестр.
 
 ## Структура проекта
 
-Целевая структура модулей в `src/` (`tools/` пока предстоит создать):
+Структура модулей в `src/`:
 
 ```text
 src/
 ├── main.rs    # точка входа бинарника windy
 ├── core/      # agent loop, event bus, контекст-менеджер, gateway/
-├── tools/     # read/edit/bash/grep + edit-стратегии
+├── tools/     # Tool runtime, read/edit/bash/grep + edit-стратегии
 └── cli/       # headless binary (мгновенный старт)
 ```
 
@@ -29,7 +30,7 @@ src/
 
 - `cli/` — разбор аргументов, быстрый headless-запуск, вывод событий агента в stdout/stderr. Не содержит логики цикла и инструментов.
 - `core/` — agent loop (запрос к модели → вызов инструментов → повтор до завершения), event bus для событий и стриминга, контекст-менеджер (история диалога, системный промпт, бюджет токенов).
-- `tools/` — инструменты `read` / `edit` / `bash` / `grep`, стратегии редактирования файлов (точечная замена, запись целиком и т.д.).
+- `tools/` — минимальный runtime (`Tool`, реестр, схемы и результаты); далее инструменты `read` / `edit` / `bash` / `grep` и стратегии редактирования файлов (точечная замена, запись целиком и т.д.).
 
 ## Команды
 
