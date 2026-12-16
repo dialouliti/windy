@@ -1,7 +1,7 @@
 use futures_util::StreamExt;
 use thiserror::Error;
 
-use crate::core::context::History;
+use crate::core::context::{ContextBudget, ContextError, History, TokenCounter};
 use crate::core::events::{AgentEvent, AgentEventKind, AgentIdentity, EventBus};
 use crate::core::gateway::{ChatRequest, ChatResponseBuilder, GatewayError, Provider};
 use crate::tools::ToolRegistry;
@@ -10,10 +10,20 @@ use crate::tools::ToolRegistry;
 pub enum AgentError {
     #[error("gateway error: {0}")]
     Gateway(#[from] GatewayError),
+    #[error("context error: {0}")]
+    Context(#[from] ContextError),
     #[error("model returned an empty response")]
     EmptyResponse,
     #[error("agent did not finish within {max_iterations} iterations")]
     MaxIterations { max_iterations: usize },
+}
+
+pub struct AgentConfig {
+    pub model: String,
+    pub system_prompt: String,
+    pub context_budget: ContextBudget,
+    pub token_counter: TokenCounter,
+    pub max_iterations: usize,
 }
 
 pub struct Agent<P: Provider> {
@@ -30,19 +40,21 @@ pub struct Agent<P: Provider> {
 impl<P: Provider> Agent<P> {
     pub fn new(
         provider: P,
-        model: String,
-        system_prompt: String,
         tools: ToolRegistry,
-        max_iterations: usize,
+        config: AgentConfig,
         events: EventBus,
         identity: AgentIdentity,
     ) -> Self {
         Self {
             provider,
-            model,
-            history: History::new(system_prompt),
+            model: config.model,
+            history: History::new(
+                config.system_prompt,
+                config.context_budget,
+                config.token_counter,
+            ),
             tools,
-            max_iterations,
+            max_iterations: config.max_iterations,
             events,
             identity,
             sequence: 0,
@@ -72,11 +84,12 @@ impl<P: Provider> Agent<P> {
     async fn run_inner(&mut self) -> Result<String, AgentError> {
         for iteration in 1..=self.max_iterations {
             self.emit(AgentEventKind::IterationStarted { iteration });
+            let tools = self.tools.definitions();
             let request = ChatRequest {
                 model: self.model.clone(),
-                messages: self.history.messages(),
+                messages: self.history.request_messages(&tools)?,
                 temperature: None,
-                tools: self.tools.definitions(),
+                tools,
             };
             let mut stream = self.provider.chat_stream(&request).await?;
             let mut response = ChatResponseBuilder::default();
@@ -155,7 +168,7 @@ mod tests {
         ChatChunk, ChatResponse, ChatStream, Choice, FunctionCall, FunctionCallDelta, Message,
         MessageDelta, Role, StreamChoice, ToolCall, ToolCallDelta, ToolCallKind,
     };
-    use crate::tools::{Tool, ToolError, ToolFuture, ToolSpec};
+    use crate::tools::{Tool, ToolError, ToolFuture, ToolResult, ToolSpec};
 
     type ScriptedChunks = Vec<Result<ChatChunk, GatewayError>>;
     type ScriptedStream = Result<ScriptedChunks, GatewayError>;
@@ -238,6 +251,23 @@ mod tests {
                 } else {
                     Ok(format!("{} result", self.name))
                 }
+            })
+        }
+    }
+
+    struct LargeTool;
+
+    impl Tool for LargeTool {
+        fn definition(&self) -> ToolSpec {
+            ToolSpec::function("large", "Return large output", json!({"type": "object"}))
+        }
+
+        fn execute(&self, _arguments: Value) -> ToolFuture<'_> {
+            Box::pin(async {
+                let mut output = "begin-".repeat(200);
+                output.push_str(&"🙂".repeat(200));
+                output.push_str("-end");
+                Ok(output)
             })
         }
     }
@@ -341,10 +371,18 @@ mod tests {
         let receiver = events.subscribe();
         let agent = Agent::new(
             provider,
-            "test-model".to_string(),
-            "system".to_string(),
             tools,
-            max_iterations,
+            AgentConfig {
+                model: "test-model".to_string(),
+                system_prompt: "system".to_string(),
+                context_budget: ContextBudget {
+                    max_tokens: 100_000,
+                    reserved_output_tokens: 1_000,
+                    max_tool_result_tokens: 4_096,
+                },
+                token_counter: TokenCounter::heuristic(),
+                max_iterations,
+            },
             events,
             AgentIdentity::new(AgentId::from("agent-1"), SessionId::from("session-1")),
         );
@@ -459,6 +497,55 @@ mod tests {
                 .unwrap()
                 .contains("second result")
         );
+    }
+
+    #[tokio::test]
+    async fn bounds_large_tool_output_in_the_next_request() {
+        let mut tools = ToolRegistry::new();
+        tools.register(LargeTool).unwrap();
+        let (provider, state) = ScriptedProvider::new(vec![
+            calls_response(vec![call("call-1", "large", "{}")]),
+            text_response("done"),
+        ]);
+        let mut agent = Agent::new(
+            provider,
+            tools,
+            AgentConfig {
+                model: "test-model".to_string(),
+                system_prompt: "system".to_string(),
+                context_budget: ContextBudget {
+                    max_tokens: 700,
+                    reserved_output_tokens: 100,
+                    max_tool_result_tokens: 40,
+                },
+                token_counter: TokenCounter::heuristic(),
+                max_iterations: 4,
+            },
+            EventBus::new(),
+            AgentIdentity::new(AgentId::from("agent-1"), SessionId::from("session-1")),
+        );
+
+        assert_eq!(agent.run("read a large file").await.unwrap(), "done");
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.requests.len(), 2);
+        for request in &state.requests {
+            assert!(
+                TokenCounter::heuristic().request_tokens(&request.messages, &request.tools) <= 600
+            );
+        }
+        let tool_message = state.requests[1]
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .unwrap();
+        assert_eq!(tool_message.tool_call_id.as_deref(), Some("call-1"));
+        let result: ToolResult =
+            serde_json::from_str(tool_message.content.as_deref().unwrap()).unwrap();
+        assert!(!result.is_error);
+        assert!(result.content.starts_with("begin-"));
+        assert!(result.content.contains("[tool output truncated]"));
+        assert!(result.content.ends_with("-end"));
     }
 
     #[tokio::test]

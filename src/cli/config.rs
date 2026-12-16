@@ -10,7 +10,13 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use super::Cli;
-use crate::core::{events::DEFAULT_EVENT_BUFFER_SIZE, gateway::OpenAiConfig};
+use crate::core::{
+    context::{
+        ContextBudget, DEFAULT_APFEL_CONTEXT_BUDGET, DEFAULT_OPENAI_CONTEXT_BUDGET, TokenCounter,
+    },
+    events::DEFAULT_EVENT_BUFFER_SIZE,
+    gateway::OpenAiConfig,
+};
 
 const DEFAULT_MAX_ITERATIONS: usize = 8;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
@@ -81,6 +87,7 @@ pub struct ResolvedConfig {
     max_iterations: usize,
     request_timeout_secs: u64,
     event_buffer_size: usize,
+    context: ContextOverrides,
     openai: ProviderSettings,
     apfel: ProviderSettings,
     openai_api_key: Option<String>,
@@ -93,6 +100,7 @@ impl Default for ResolvedConfig {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             event_buffer_size: DEFAULT_EVENT_BUFFER_SIZE,
+            context: ContextOverrides::default(),
             openai: ProviderSettings {
                 base_url: DEFAULT_OPENAI_BASE_URL.to_string(),
                 model: DEFAULT_OPENAI_MODEL.to_string(),
@@ -113,6 +121,30 @@ impl ResolvedConfig {
 
     pub fn event_buffer_size(&self) -> usize {
         self.event_buffer_size
+    }
+
+    pub fn context_budget(&self) -> ContextBudget {
+        let mut budget = match self.provider {
+            ProviderKind::Openai => DEFAULT_OPENAI_CONTEXT_BUDGET,
+            ProviderKind::Apfel => DEFAULT_APFEL_CONTEXT_BUDGET,
+        };
+        if let Some(max_tokens) = self.context.max_tokens {
+            budget.max_tokens = max_tokens;
+        }
+        if let Some(reserved_output_tokens) = self.context.reserved_output_tokens {
+            budget.reserved_output_tokens = reserved_output_tokens;
+        }
+        if let Some(max_tool_result_tokens) = self.context.max_tool_result_tokens {
+            budget.max_tool_result_tokens = max_tool_result_tokens;
+        }
+        budget
+    }
+
+    pub fn token_counter(&self) -> TokenCounter {
+        match self.provider {
+            ProviderKind::Openai => TokenCounter::openai(self.openai.model.clone()),
+            ProviderKind::Apfel => TokenCounter::heuristic(),
+        }
     }
 
     pub fn provider_config(&self) -> OpenAiConfig {
@@ -154,6 +186,32 @@ impl ResolvedConfig {
                 "events.buffer_size must be greater than zero".to_string(),
             ));
         }
+        let context = self.context_budget();
+        if context.max_tokens == 0 {
+            return Err(ConfigError::Invalid(
+                "context.max_tokens must be greater than zero".to_string(),
+            ));
+        }
+        if context.reserved_output_tokens == 0 {
+            return Err(ConfigError::Invalid(
+                "context.reserved_output_tokens must be greater than zero".to_string(),
+            ));
+        }
+        if context.max_tool_result_tokens == 0 {
+            return Err(ConfigError::Invalid(
+                "context.max_tool_result_tokens must be greater than zero".to_string(),
+            ));
+        }
+        if context.reserved_output_tokens >= context.max_tokens {
+            return Err(ConfigError::Invalid(
+                "context.reserved_output_tokens must be less than context.max_tokens".to_string(),
+            ));
+        }
+        if context.max_tool_result_tokens > context.max_tokens - context.reserved_output_tokens {
+            return Err(ConfigError::Invalid(
+                "context.max_tool_result_tokens must fit within the input token budget".to_string(),
+            ));
+        }
         for (name, settings) in [("openai", &self.openai), ("apfel", &self.apfel)] {
             if settings.model.trim().is_empty() {
                 return Err(ConfigError::Invalid(format!(
@@ -177,6 +235,7 @@ struct FileConfig {
     agent: AgentOverrides,
     gateway: GatewayOverrides,
     events: EventOverrides,
+    context: ContextOverrides,
     providers: ProvidersOverrides,
 }
 
@@ -194,6 +253,7 @@ impl FileConfig {
         if let Some(buffer_size) = self.events.buffer_size {
             config.event_buffer_size = buffer_size;
         }
+        self.context.apply(&mut config.context);
         self.providers.openai.apply(&mut config.openai);
         self.providers.apfel.apply(&mut config.apfel);
     }
@@ -215,6 +275,28 @@ struct GatewayOverrides {
 #[serde(default, deny_unknown_fields)]
 struct EventOverrides {
     buffer_size: Option<usize>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ContextOverrides {
+    max_tokens: Option<usize>,
+    reserved_output_tokens: Option<usize>,
+    max_tool_result_tokens: Option<usize>,
+}
+
+impl ContextOverrides {
+    fn apply(self, target: &mut Self) {
+        if let Some(max_tokens) = self.max_tokens {
+            target.max_tokens = Some(max_tokens);
+        }
+        if let Some(reserved_output_tokens) = self.reserved_output_tokens {
+            target.reserved_output_tokens = Some(reserved_output_tokens);
+        }
+        if let Some(max_tool_result_tokens) = self.max_tool_result_tokens {
+            target.max_tool_result_tokens = Some(max_tool_result_tokens);
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -250,6 +332,9 @@ struct EnvConfig {
     max_iterations: Option<usize>,
     request_timeout_secs: Option<u64>,
     event_buffer_size: Option<usize>,
+    context_max_tokens: Option<usize>,
+    reserved_output_tokens: Option<usize>,
+    max_tool_result_tokens: Option<usize>,
     openai: ProviderOverrides,
     apfel: ProviderOverrides,
     openai_api_key: Option<String>,
@@ -264,6 +349,9 @@ impl EnvConfig {
             max_iterations: parse_env(env, "WINDY_MAX_ITERATIONS")?,
             request_timeout_secs: parse_env(env, "WINDY_REQUEST_TIMEOUT_SECS")?,
             event_buffer_size: parse_env(env, "WINDY_EVENT_BUFFER_SIZE")?,
+            context_max_tokens: parse_env(env, "WINDY_CONTEXT_MAX_TOKENS")?,
+            reserved_output_tokens: parse_env(env, "WINDY_RESERVED_OUTPUT_TOKENS")?,
+            max_tool_result_tokens: parse_env(env, "WINDY_MAX_TOOL_RESULT_TOKENS")?,
             openai: ProviderOverrides {
                 base_url: env.var("OPENAI_BASE_URL"),
                 model: env.var("OPENAI_MODEL"),
@@ -403,6 +491,12 @@ fn resolve(
     if let Some(event_buffer_size) = env.event_buffer_size {
         config.event_buffer_size = event_buffer_size;
     }
+    ContextOverrides {
+        max_tokens: env.context_max_tokens,
+        reserved_output_tokens: env.reserved_output_tokens,
+        max_tool_result_tokens: env.max_tool_result_tokens,
+    }
+    .apply(&mut config.context);
     if let Some(max_iterations) = cli.max_iterations {
         config.max_iterations = max_iterations;
     }
@@ -412,6 +506,12 @@ fn resolve(
     if let Some(event_buffer_size) = cli.event_buffer_size {
         config.event_buffer_size = event_buffer_size;
     }
+    ContextOverrides {
+        max_tokens: cli.context_max_tokens,
+        reserved_output_tokens: cli.reserved_output_tokens,
+        max_tool_result_tokens: cli.max_tool_result_tokens,
+    }
+    .apply(&mut config.context);
 
     config.validate()?;
     config.openai_api_key = env.openai_api_key.filter(|key| !key.is_empty());
@@ -458,6 +558,11 @@ mod tests {
         assert_eq!(config.max_iterations, 8);
         assert_eq!(config.request_timeout_secs, 120);
         assert_eq!(config.event_buffer_size, DEFAULT_EVENT_BUFFER_SIZE);
+        assert_eq!(config.context_budget(), DEFAULT_OPENAI_CONTEXT_BUDGET);
+        assert_eq!(
+            config.token_counter(),
+            TokenCounter::openai(DEFAULT_OPENAI_MODEL)
+        );
         assert_eq!(config.openai.base_url, DEFAULT_OPENAI_BASE_URL);
         assert_eq!(config.openai.model, DEFAULT_OPENAI_MODEL);
         assert_eq!(config.apfel.base_url, DEFAULT_APFEL_BASE_URL);
@@ -488,6 +593,8 @@ mod tests {
 
         assert_eq!(config.provider, ProviderKind::Apfel);
         assert_eq!(config.max_iterations, 5);
+        assert_eq!(config.context_budget(), DEFAULT_APFEL_CONTEXT_BUDGET);
+        assert_eq!(config.token_counter(), TokenCounter::heuristic());
         assert_eq!(config.openai.base_url, "https://user.example/v1");
         assert_eq!(config.apfel.model, "project-model");
         assert_eq!(config.apfel.base_url, DEFAULT_APFEL_BASE_URL);
@@ -504,6 +611,10 @@ mod tests {
             request_timeout_secs = 30
             [events]
             buffer_size = 32
+            [context]
+            max_tokens = 20_000
+            reserved_output_tokens = 2_000
+            max_tool_result_tokens = 1_000
             [providers.apfel]
             model = "file-model"
             base_url = "http://file/v1"
@@ -516,6 +627,9 @@ mod tests {
             max_iterations: Some(6),
             request_timeout_secs: Some(60),
             event_buffer_size: Some(64),
+            context_max_tokens: Some(24_000),
+            reserved_output_tokens: Some(3_000),
+            max_tool_result_tokens: Some(1_500),
             apfel: ProviderOverrides {
                 model: Some("legacy-model".to_string()),
                 base_url: Some("http://legacy/v1".to_string()),
@@ -536,6 +650,12 @@ mod tests {
             "90",
             "--event-buffer-size",
             "128",
+            "--context-max-tokens",
+            "30000",
+            "--reserved-output-tokens",
+            "4000",
+            "--max-tool-result-tokens",
+            "2000",
             "-p",
             "hello",
         ]);
@@ -548,6 +668,14 @@ mod tests {
         assert_eq!(config.max_iterations, 9);
         assert_eq!(config.request_timeout_secs, 90);
         assert_eq!(config.event_buffer_size, 128);
+        assert_eq!(
+            config.context_budget(),
+            ContextBudget {
+                max_tokens: 30_000,
+                reserved_output_tokens: 4_000,
+                max_tool_result_tokens: 2_000,
+            }
+        );
         assert!(provider.api_key.is_none());
     }
 
@@ -577,10 +705,15 @@ mod tests {
 
     #[test]
     fn generic_env_and_cli_provider_override_lower_priority_sources() {
-        let file = file("[providers.apfel]\nmodel = \"file-model\"");
+        let file = file(
+            "[context]\nmax_tokens = 9000\nreserved_output_tokens = 900\nmax_tool_result_tokens = 800\n[providers.apfel]\nmodel = \"file-model\"",
+        );
         let env = EnvConfig {
             provider: Some(ProviderKind::Openai),
             model: Some("generic-model".to_string()),
+            context_max_tokens: Some(10_000),
+            reserved_output_tokens: Some(1_000),
+            max_tool_result_tokens: Some(1_200),
             apfel: ProviderOverrides {
                 model: Some("legacy-model".to_string()),
                 base_url: None,
@@ -597,6 +730,14 @@ mod tests {
 
         assert_eq!(config.provider, ProviderKind::Apfel);
         assert_eq!(config.apfel.model, "generic-model");
+        assert_eq!(
+            config.context_budget(),
+            ContextBudget {
+                max_tokens: 10_000,
+                reserved_output_tokens: 1_000,
+                max_tool_result_tokens: 1_200,
+            }
+        );
     }
 
     #[test]
@@ -606,6 +747,15 @@ mod tests {
             ("WINDY_MODEL".to_string(), "generic".to_string()),
             ("WINDY_MAX_ITERATIONS".to_string(), "11".to_string()),
             ("WINDY_EVENT_BUFFER_SIZE".to_string(), "128".to_string()),
+            ("WINDY_CONTEXT_MAX_TOKENS".to_string(), "12000".to_string()),
+            (
+                "WINDY_RESERVED_OUTPUT_TOKENS".to_string(),
+                "1400".to_string(),
+            ),
+            (
+                "WINDY_MAX_TOOL_RESULT_TOKENS".to_string(),
+                "1600".to_string(),
+            ),
             ("APFEL_MODEL".to_string(), "legacy".to_string()),
         ]);
 
@@ -615,6 +765,9 @@ mod tests {
         assert_eq!(config.model.as_deref(), Some("generic"));
         assert_eq!(config.max_iterations, Some(11));
         assert_eq!(config.event_buffer_size, Some(128));
+        assert_eq!(config.context_max_tokens, Some(12_000));
+        assert_eq!(config.reserved_output_tokens, Some(1_400));
+        assert_eq!(config.max_tool_result_tokens, Some(1_600));
         assert_eq!(config.apfel.model.as_deref(), Some("legacy"));
     }
 
@@ -684,6 +837,35 @@ mod tests {
             .expect("expected error")
             .to_string();
         assert!(err.contains("providers.openai.model"));
+    }
+
+    #[test]
+    fn rejects_invalid_context_budgets() {
+        for (source, field) in [
+            ("[context]\nmax_tokens = 0", "context.max_tokens"),
+            (
+                "[context]\nreserved_output_tokens = 0",
+                "context.reserved_output_tokens",
+            ),
+            (
+                "[context]\nmax_tool_result_tokens = 0",
+                "context.max_tool_result_tokens",
+            ),
+            (
+                "[context]\nmax_tokens = 100\nreserved_output_tokens = 100",
+                "reserved_output_tokens",
+            ),
+            (
+                "[context]\nmax_tokens = 1000\nreserved_output_tokens = 500\nmax_tool_result_tokens = 501",
+                "max_tool_result_tokens",
+            ),
+        ] {
+            let err = resolve(&cli(&["windy", "-p", "hello"]), vec![file(source)], env())
+                .err()
+                .expect("expected error")
+                .to_string();
+            assert!(err.contains(field), "unexpected error: {err}");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::{path::PathBuf, process::ExitCode};
 use clap::Parser;
 
 use crate::core::{
-    agent::Agent,
+    agent::{Agent, AgentConfig},
     events::{AgentId, AgentIdentity, EventBus, SessionId},
     gateway::OpenAiProvider,
 };
@@ -28,6 +28,12 @@ struct Cli {
     request_timeout_secs: Option<u64>,
     #[arg(long)]
     event_buffer_size: Option<usize>,
+    #[arg(long)]
+    context_max_tokens: Option<usize>,
+    #[arg(long)]
+    reserved_output_tokens: Option<usize>,
+    #[arg(long)]
+    max_tool_result_tokens: Option<usize>,
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     #[arg(short = 'p', value_name = "TEXT", required = true, num_args = 1.., allow_hyphen_values = true)]
@@ -95,13 +101,17 @@ async fn run_inner(prompt: &str, config: &config::ResolvedConfig) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let model = provider.model().to_string();
+    let agent_config = AgentConfig {
+        model: provider.model().to_string(),
+        system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+        context_budget: config.context_budget(),
+        token_counter: config.token_counter(),
+        max_iterations: config.max_iterations(),
+    };
     let mut agent = Agent::new(
         provider,
-        model,
-        DEFAULT_SYSTEM_PROMPT.to_string(),
         ToolRegistry::new(),
-        config.max_iterations(),
+        agent_config,
         events,
         AgentIdentity::new(AgentId::generate(), SessionId::generate()),
     );
