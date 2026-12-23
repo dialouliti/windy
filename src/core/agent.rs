@@ -1,6 +1,9 @@
+use std::time::Instant;
+
 use futures_util::StreamExt;
 use thiserror::Error;
 
+use crate::core::analytics::AnalyticsReport;
 use crate::core::context::{ContextBudget, ContextError, History, TokenCounter};
 use crate::core::events::{AgentEvent, AgentEventKind, AgentIdentity, EventBus};
 use crate::core::gateway::{ChatRequest, ChatResponseBuilder, GatewayError, Provider};
@@ -35,6 +38,7 @@ pub struct Agent<P: Provider> {
     events: EventBus,
     identity: AgentIdentity,
     sequence: u64,
+    analytics: AnalyticsReport,
 }
 
 impl<P: Provider> Agent<P> {
@@ -58,14 +62,19 @@ impl<P: Provider> Agent<P> {
             events,
             identity,
             sequence: 0,
+            analytics: AnalyticsReport::default(),
         }
     }
 
     pub async fn run(&mut self, prompt: &str) -> Result<String, AgentError> {
+        self.analytics = AnalyticsReport::default();
+        let started = Instant::now();
         self.history.push_user(prompt);
         self.emit(AgentEventKind::AgentStarted);
 
-        match self.run_inner().await {
+        let result = self.run_inner().await;
+        self.analytics.finish(started.elapsed(), result.is_err());
+        match result {
             Ok(response) => {
                 self.emit(AgentEventKind::AgentCompleted {
                     response: response.clone(),
@@ -81,6 +90,10 @@ impl<P: Provider> Agent<P> {
         }
     }
 
+    pub fn analytics(&self) -> &AnalyticsReport {
+        &self.analytics
+    }
+
     async fn run_inner(&mut self) -> Result<String, AgentError> {
         for iteration in 1..=self.max_iterations {
             self.emit(AgentEventKind::IterationStarted { iteration });
@@ -91,10 +104,25 @@ impl<P: Provider> Agent<P> {
                 temperature: None,
                 tools,
             };
-            let mut stream = self.provider.chat_stream(&request).await?;
+            let model_started = Instant::now();
+            let mut stream = match self.provider.chat_stream(&request).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    self.analytics
+                        .record_model(iteration, model_started.elapsed(), true);
+                    return Err(error.into());
+                }
+            };
             let mut response = ChatResponseBuilder::default();
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        self.analytics
+                            .record_model(iteration, model_started.elapsed(), true);
+                        return Err(error.into());
+                    }
+                };
                 if let Some(text) = chunk.text() {
                     self.emit(AgentEventKind::ResponseDelta {
                         text: text.to_string(),
@@ -102,6 +130,8 @@ impl<P: Provider> Agent<P> {
                 }
                 response.push(chunk);
             }
+            self.analytics
+                .record_model(iteration, model_started.elapsed(), false);
 
             let response = response.finish();
             let message = response
@@ -125,10 +155,17 @@ impl<P: Provider> Agent<P> {
             self.history.push_assistant_message(message);
             for call in tool_calls {
                 self.emit(AgentEventKind::ToolCallStarted { call: call.clone() });
+                let tool_started = Instant::now();
                 let result = self
                     .tools
                     .execute(&call.function.name, &call.function.arguments)
                     .await;
+                self.analytics.record_tool(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    tool_started.elapsed(),
+                    result.is_error,
+                );
                 self.emit(AgentEventKind::ToolCallFinished {
                     call_id: call.id.clone(),
                     result: result.clone(),
@@ -163,6 +200,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::core::analytics::AnalyticsOperation;
     use crate::core::events::{AgentId, SessionId};
     use crate::core::gateway::{
         ChatChunk, ChatResponse, ChatStream, Choice, FunctionCall, FunctionCallDelta, Message,
@@ -432,10 +470,30 @@ mod tests {
             text_response("done"),
         ]);
 
-        let result = agent(provider, tools, 4).run("prompt").await.unwrap();
+        let mut agent = agent(provider, tools, 4);
+        let result = agent.run("prompt").await.unwrap();
 
         assert_eq!(result, "done");
         assert_eq!(calls.lock().unwrap().len(), 1);
+        let analytics = agent.analytics();
+        assert!(!analytics.is_error);
+        assert_eq!(analytics.operations.len(), 3);
+        assert!(matches!(
+            analytics.operations[0].operation,
+            AnalyticsOperation::Model { iteration: 1 }
+        ));
+        assert!(matches!(
+            &analytics.operations[1].operation,
+            AnalyticsOperation::Tool { call_id, name }
+                if call_id == "call-1" && name == "echo"
+        ));
+        assert!(!analytics.operations[1].is_error);
+        assert!(matches!(
+            analytics.operations[2].operation,
+            AnalyticsOperation::Model { iteration: 2 }
+        ));
+        assert_eq!(analytics.model_summary().calls, 2);
+        assert_eq!(analytics.tool_summaries()["echo"].calls, 1);
         let state = state.lock().unwrap();
         assert_eq!(state.requests.len(), 2);
         assert_eq!(state.requests[1].tools.len(), 1);
@@ -689,6 +747,9 @@ mod tests {
         assert_eq!(call_id, "call-1");
         assert!(result.is_error);
         assert!(result.content.contains("unknown tool"));
+        let tool_summary = agent.analytics().tool_summaries()["missing"];
+        assert_eq!(tool_summary.calls, 1);
+        assert_eq!(tool_summary.errors, 1);
     }
 
     #[tokio::test]
@@ -708,6 +769,11 @@ mod tests {
             AgentEventKind::AgentFailed { error } if error.contains("broken stream")
         ));
         assert!(events.try_recv().is_err());
+        let analytics = agent.analytics();
+        assert!(analytics.is_error);
+        assert_eq!(analytics.operations.len(), 1);
+        assert!(analytics.operations[0].is_error);
+        assert_eq!(analytics.model_summary().errors, 1);
     }
 
     #[tokio::test]

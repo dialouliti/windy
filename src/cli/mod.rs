@@ -1,3 +1,4 @@
+mod analytics;
 mod config;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -34,6 +35,8 @@ struct Cli {
     reserved_output_tokens: Option<usize>,
     #[arg(long)]
     max_tool_result_tokens: Option<usize>,
+    #[arg(long)]
+    analytics: bool,
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     #[arg(short = 'p', value_name = "TEXT", required = true, num_args = 1.., allow_hyphen_values = true)]
@@ -116,7 +119,15 @@ async fn run_inner(prompt: &str, config: &config::ResolvedConfig) -> ExitCode {
         AgentIdentity::new(AgentId::generate(), SessionId::generate()),
     );
 
-    match agent.run(prompt).await {
+    let result = agent.run(prompt).await;
+    if config.analytics_enabled()
+        && let Err(error) =
+            analytics::write_report(agent.analytics(), &mut std::io::stderr().lock())
+    {
+        eprintln!("failed to write analytics: {error}");
+    }
+
+    match result {
         Ok(text) => {
             println!("{text}");
             ExitCode::SUCCESS
@@ -147,6 +158,7 @@ mod tests {
             "apfel",
             "--max-iterations",
             "4",
+            "--analytics",
             "-p",
             "hello",
         ])
@@ -154,6 +166,7 @@ mod tests {
 
         assert_eq!(cli.provider, Some(config::ProviderKind::Apfel));
         assert_eq!(cli.max_iterations, Some(4));
+        assert!(cli.analytics);
         assert_eq!(cli.prompt(), "hello");
     }
 

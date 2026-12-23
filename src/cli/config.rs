@@ -88,6 +88,7 @@ pub struct ResolvedConfig {
     request_timeout_secs: u64,
     event_buffer_size: usize,
     context: ContextOverrides,
+    analytics_enabled: bool,
     openai: ProviderSettings,
     apfel: ProviderSettings,
     openai_api_key: Option<String>,
@@ -101,6 +102,7 @@ impl Default for ResolvedConfig {
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             event_buffer_size: DEFAULT_EVENT_BUFFER_SIZE,
             context: ContextOverrides::default(),
+            analytics_enabled: false,
             openai: ProviderSettings {
                 base_url: DEFAULT_OPENAI_BASE_URL.to_string(),
                 model: DEFAULT_OPENAI_MODEL.to_string(),
@@ -121,6 +123,10 @@ impl ResolvedConfig {
 
     pub fn event_buffer_size(&self) -> usize {
         self.event_buffer_size
+    }
+
+    pub fn analytics_enabled(&self) -> bool {
+        self.analytics_enabled
     }
 
     pub fn context_budget(&self) -> ContextBudget {
@@ -235,6 +241,7 @@ struct FileConfig {
     agent: AgentOverrides,
     gateway: GatewayOverrides,
     events: EventOverrides,
+    analytics: AnalyticsOverrides,
     context: ContextOverrides,
     providers: ProvidersOverrides,
 }
@@ -252,6 +259,9 @@ impl FileConfig {
         }
         if let Some(buffer_size) = self.events.buffer_size {
             config.event_buffer_size = buffer_size;
+        }
+        if let Some(enabled) = self.analytics.enabled {
+            config.analytics_enabled = enabled;
         }
         self.context.apply(&mut config.context);
         self.providers.openai.apply(&mut config.openai);
@@ -275,6 +285,12 @@ struct GatewayOverrides {
 #[serde(default, deny_unknown_fields)]
 struct EventOverrides {
     buffer_size: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AnalyticsOverrides {
+    enabled: Option<bool>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -332,6 +348,7 @@ struct EnvConfig {
     max_iterations: Option<usize>,
     request_timeout_secs: Option<u64>,
     event_buffer_size: Option<usize>,
+    analytics_enabled: Option<bool>,
     context_max_tokens: Option<usize>,
     reserved_output_tokens: Option<usize>,
     max_tool_result_tokens: Option<usize>,
@@ -349,6 +366,7 @@ impl EnvConfig {
             max_iterations: parse_env(env, "WINDY_MAX_ITERATIONS")?,
             request_timeout_secs: parse_env(env, "WINDY_REQUEST_TIMEOUT_SECS")?,
             event_buffer_size: parse_env(env, "WINDY_EVENT_BUFFER_SIZE")?,
+            analytics_enabled: parse_env(env, "WINDY_ANALYTICS")?,
             context_max_tokens: parse_env(env, "WINDY_CONTEXT_MAX_TOKENS")?,
             reserved_output_tokens: parse_env(env, "WINDY_RESERVED_OUTPUT_TOKENS")?,
             max_tool_result_tokens: parse_env(env, "WINDY_MAX_TOOL_RESULT_TOKENS")?,
@@ -491,6 +509,9 @@ fn resolve(
     if let Some(event_buffer_size) = env.event_buffer_size {
         config.event_buffer_size = event_buffer_size;
     }
+    if let Some(enabled) = env.analytics_enabled {
+        config.analytics_enabled = enabled;
+    }
     ContextOverrides {
         max_tokens: env.context_max_tokens,
         reserved_output_tokens: env.reserved_output_tokens,
@@ -505,6 +526,9 @@ fn resolve(
     }
     if let Some(event_buffer_size) = cli.event_buffer_size {
         config.event_buffer_size = event_buffer_size;
+    }
+    if cli.analytics {
+        config.analytics_enabled = true;
     }
     ContextOverrides {
         max_tokens: cli.context_max_tokens,
@@ -558,6 +582,7 @@ mod tests {
         assert_eq!(config.max_iterations, 8);
         assert_eq!(config.request_timeout_secs, 120);
         assert_eq!(config.event_buffer_size, DEFAULT_EVENT_BUFFER_SIZE);
+        assert!(!config.analytics_enabled());
         assert_eq!(config.context_budget(), DEFAULT_OPENAI_CONTEXT_BUDGET);
         assert_eq!(
             config.token_counter(),
@@ -680,6 +705,46 @@ mod tests {
     }
 
     #[test]
+    fn analytics_uses_file_env_and_cli_priority() {
+        let file_config = file("[analytics]\nenabled = false");
+        let plain_cli = cli(&["windy", "-p", "hello"]);
+        let config = resolve(
+            &plain_cli,
+            vec![file_config],
+            EnvConfig {
+                analytics_enabled: Some(true),
+                ..env()
+            },
+        )
+        .unwrap();
+        assert!(config.analytics_enabled());
+
+        let file_config = file("[analytics]\nenabled = true");
+        let config = resolve(
+            &plain_cli,
+            vec![file_config],
+            EnvConfig {
+                analytics_enabled: Some(false),
+                ..env()
+            },
+        )
+        .unwrap();
+        assert!(!config.analytics_enabled());
+
+        let flag_cli = cli(&["windy", "--analytics", "-p", "hello"]);
+        let config = resolve(
+            &flag_cli,
+            vec![],
+            EnvConfig {
+                analytics_enabled: Some(false),
+                ..env()
+            },
+        )
+        .unwrap();
+        assert!(config.analytics_enabled());
+    }
+
+    #[test]
     fn legacy_env_overrides_selected_provider_file() {
         let file = file(
             r#"
@@ -747,6 +812,7 @@ mod tests {
             ("WINDY_MODEL".to_string(), "generic".to_string()),
             ("WINDY_MAX_ITERATIONS".to_string(), "11".to_string()),
             ("WINDY_EVENT_BUFFER_SIZE".to_string(), "128".to_string()),
+            ("WINDY_ANALYTICS".to_string(), "true".to_string()),
             ("WINDY_CONTEXT_MAX_TOKENS".to_string(), "12000".to_string()),
             (
                 "WINDY_RESERVED_OUTPUT_TOKENS".to_string(),
@@ -765,6 +831,7 @@ mod tests {
         assert_eq!(config.model.as_deref(), Some("generic"));
         assert_eq!(config.max_iterations, Some(11));
         assert_eq!(config.event_buffer_size, Some(128));
+        assert_eq!(config.analytics_enabled, Some(true));
         assert_eq!(config.context_max_tokens, Some(12_000));
         assert_eq!(config.reserved_output_tokens, Some(1_400));
         assert_eq!(config.max_tool_result_tokens, Some(1_600));

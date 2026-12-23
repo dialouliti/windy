@@ -51,6 +51,9 @@ request_timeout_secs = 120
 [events]
 buffer_size = 256
 
+[analytics]
+enabled = false
+
 [context]
 max_tokens = 32768
 reserved_output_tokens = 4096
@@ -75,6 +78,7 @@ model = "apple-foundationmodel"
 | `--max-iterations <N>` | `WINDY_MAX_ITERATIONS` | `8` |
 | `--request-timeout-secs <N>` | `WINDY_REQUEST_TIMEOUT_SECS` | `120` |
 | `--event-buffer-size <N>` | `WINDY_EVENT_BUFFER_SIZE` | `256` |
+| `--analytics` | `WINDY_ANALYTICS` | `false` |
 | `--context-max-tokens <N>` | `WINDY_CONTEXT_MAX_TOKENS` | `32768` для openai, `4096` для apfel |
 | `--reserved-output-tokens <N>` | `WINDY_RESERVED_OUTPUT_TOKENS` | `4096` для openai, `1024` для apfel |
 | `--max-tool-result-tokens <N>` | `WINDY_MAX_TOOL_RESULT_TOKENS` | `4096` для openai, `1024` для apfel |
@@ -118,6 +122,14 @@ model = "apple-foundationmodel"
 `AgentEvent` содержит `agent_id`, `session_id`, монотонный `sequence` внутри агента, `timestamp_ms` и serde-сериализуемый `AgentEventKind` в `snake_case`. Публикуются события начала/завершения агента и итераций, текстовые delta, полные ответы модели, начало/завершение инструментов и фатальные ошибки. Ошибки инструментов передаются в `ToolCallFinished.result`; фрагменты JSON-аргументов не публикуются. Вызывающий код задаёт оба идентификатора при создании `Agent`; CLI генерирует UUID.
 
 Текущий CLI не выводит события и не печатает токены по мере поступления: финальный ответ по-прежнему целиком печатается в stdout. Потоковый и JSONL-вывод добавляются в задаче полноценного headless-режима.
+
+## Performance analytics
+
+Режим включается флагом `--analytics`, переменной `WINDY_ANALYTICS=true` или настройкой `analytics.enabled = true`. По умолчанию вывод отключён. Ответ модели остаётся в stdout, аналитика печатается в stderr после завершения запуска, включая ошибочное завершение.
+
+`Agent` измеряет монотонными часами полный запрос к модели вместе с чтением SSE-потока и каждый вызов `ToolRegistry::execute`. Для операций выводятся длительность с дробными миллисекундами и статус; для tool call дополнительно указываются имя и `call_id`. Итоговая сводка содержит общую длительность, число и ошибки model/tool calls и суммарное время каждой категории. По каждому имени инструмента дополнительно выводятся число вызовов и ошибок, суммарное, среднее и максимальное время.
+
+Замер на границе реестра одинаково применяется к любым зарегистрированным инструментам, включая будущие `grep`, обращения к БД и MCP. Отчёт хранится только в памяти текущего запуска и не зависит от доставки событий EventBus.
 
 ## Границы MVP
 
