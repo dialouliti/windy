@@ -195,6 +195,7 @@ mod tests {
     use std::{
         collections::VecDeque,
         sync::{Arc, Mutex},
+        time::Duration,
     };
 
     use serde_json::{Value, json};
@@ -206,7 +207,7 @@ mod tests {
         ChatChunk, ChatResponse, ChatStream, Choice, FunctionCall, FunctionCallDelta, Message,
         MessageDelta, Role, StreamChoice, ToolCall, ToolCallDelta, ToolCallKind,
     };
-    use crate::tools::{Tool, ToolError, ToolFuture, ToolResult, ToolSpec};
+    use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolResult, ToolSpec};
 
     type ScriptedChunks = Vec<Result<ChatChunk, GatewayError>>;
     type ScriptedStream = Result<ScriptedChunks, GatewayError>;
@@ -278,7 +279,7 @@ mod tests {
             ToolSpec::function(self.name, "Test tool", json!({"type": "object"}))
         }
 
-        fn execute(&self, arguments: Value) -> ToolFuture<'_> {
+        fn execute<'a>(&'a self, arguments: Value, _context: &'a ToolContext) -> ToolFuture<'a> {
             Box::pin(async move {
                 self.calls
                     .lock()
@@ -300,13 +301,29 @@ mod tests {
             ToolSpec::function("large", "Return large output", json!({"type": "object"}))
         }
 
-        fn execute(&self, _arguments: Value) -> ToolFuture<'_> {
+        fn execute<'a>(&'a self, _arguments: Value, _context: &'a ToolContext) -> ToolFuture<'a> {
             Box::pin(async {
                 let mut output = "begin-".repeat(200);
                 output.push_str(&"🙂".repeat(200));
                 output.push_str("-end");
                 Ok(output)
             })
+        }
+    }
+
+    struct TimeoutTool;
+
+    impl Tool for TimeoutTool {
+        fn definition(&self) -> ToolSpec {
+            ToolSpec::function("slow", "Wait until timeout", json!({"type": "object"}))
+        }
+
+        fn timeout(&self) -> Option<Duration> {
+            Some(Duration::from_millis(10))
+        }
+
+        fn execute<'a>(&'a self, _arguments: Value, _context: &'a ToolContext) -> ToolFuture<'a> {
+            Box::pin(async { std::future::pending().await })
         }
     }
 
@@ -647,6 +664,42 @@ mod tests {
 
         assert_eq!(result["is_error"], true);
         assert_eq!(result["content"], "test failure");
+    }
+
+    #[tokio::test]
+    async fn returns_timeout_to_model_and_records_error() {
+        let mut tools = ToolRegistry::new();
+        tools.register(TimeoutTool).unwrap();
+        let (provider, state) = ScriptedProvider::new(vec![
+            calls_response(vec![call("call-1", "slow", "{}")]),
+            text_response("done"),
+        ]);
+        let (mut agent, mut events) = agent_with_events(provider, tools, 4);
+
+        assert_eq!(agent.run("prompt").await.unwrap(), "done");
+
+        let result = {
+            let state = state.lock().unwrap();
+            let message = &state.requests[1].messages[3];
+            serde_json::from_str::<ToolResult>(message.content.as_deref().unwrap()).unwrap()
+        };
+        assert!(result.is_error);
+        assert!(result.content.contains("timed out after 10 ms"));
+        let summary = agent.analytics().tool_summaries()["slow"];
+        assert_eq!(summary.calls, 1);
+        assert_eq!(summary.errors, 1);
+
+        let mut timeout_event = None;
+        for _ in 0..8 {
+            let event = events.recv().await.unwrap();
+            if let AgentEventKind::ToolCallFinished { call_id, result } = event.kind {
+                timeout_event = Some((call_id, result));
+            }
+        }
+        let (call_id, result) = timeout_event.expect("timeout completion event");
+        assert_eq!(call_id, "call-1");
+        assert!(result.is_error);
+        assert!(result.content.contains("timed out"));
     }
 
     #[tokio::test]

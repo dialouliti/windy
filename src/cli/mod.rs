@@ -1,7 +1,10 @@
 mod analytics;
 mod config;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use clap::Parser;
 
@@ -27,6 +30,10 @@ struct Cli {
     max_iterations: Option<usize>,
     #[arg(long)]
     request_timeout_secs: Option<u64>,
+    #[arg(long)]
+    tool_timeout_secs: Option<u64>,
+    #[arg(long)]
+    tool_max_result_bytes: Option<usize>,
     #[arg(long)]
     event_buffer_size: Option<usize>,
     #[arg(long)]
@@ -85,10 +92,10 @@ pub fn run() -> ExitCode {
         }
     };
 
-    runtime.block_on(run_inner(&cli.prompt(), &config))
+    runtime.block_on(run_inner(&cli.prompt(), &config, &cwd))
 }
 
-async fn run_inner(prompt: &str, config: &config::ResolvedConfig) -> ExitCode {
+async fn run_inner(prompt: &str, config: &config::ResolvedConfig, cwd: &Path) -> ExitCode {
     let provider = match OpenAiProvider::new(config.provider_config()) {
         Ok(provider) => provider,
         Err(err) => {
@@ -113,7 +120,7 @@ async fn run_inner(prompt: &str, config: &config::ResolvedConfig) -> ExitCode {
     };
     let mut agent = Agent::new(
         provider,
-        ToolRegistry::new(),
+        ToolRegistry::with_config(config.tool_registry_config(cwd)),
         agent_config,
         events,
         AgentIdentity::new(AgentId::generate(), SessionId::generate()),
@@ -158,6 +165,10 @@ mod tests {
             "apfel",
             "--max-iterations",
             "4",
+            "--tool-timeout-secs",
+            "45",
+            "--tool-max-result-bytes",
+            "2048",
             "--analytics",
             "-p",
             "hello",
@@ -166,6 +177,8 @@ mod tests {
 
         assert_eq!(cli.provider, Some(config::ProviderKind::Apfel));
         assert_eq!(cli.max_iterations, Some(4));
+        assert_eq!(cli.tool_timeout_secs, Some(45));
+        assert_eq!(cli.tool_max_result_bytes, Some(2048));
         assert!(cli.analytics);
         assert_eq!(cli.prompt(), "hello");
     }

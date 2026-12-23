@@ -17,6 +17,9 @@ use crate::core::{
     events::DEFAULT_EVENT_BUFFER_SIZE,
     gateway::OpenAiConfig,
 };
+use crate::tools::{
+    DEFAULT_MAX_TOOL_RESULT_BYTES, DEFAULT_TOOL_TIMEOUT, ToolContext, ToolRegistryConfig,
+};
 
 const DEFAULT_MAX_ITERATIONS: usize = 8;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
@@ -86,6 +89,8 @@ pub struct ResolvedConfig {
     provider: ProviderKind,
     max_iterations: usize,
     request_timeout_secs: u64,
+    tool_timeout_secs: u64,
+    tool_max_result_bytes: usize,
     event_buffer_size: usize,
     context: ContextOverrides,
     analytics_enabled: bool,
@@ -100,6 +105,8 @@ impl Default for ResolvedConfig {
             provider: ProviderKind::Openai,
             max_iterations: DEFAULT_MAX_ITERATIONS,
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+            tool_timeout_secs: DEFAULT_TOOL_TIMEOUT.as_secs(),
+            tool_max_result_bytes: DEFAULT_MAX_TOOL_RESULT_BYTES,
             event_buffer_size: DEFAULT_EVENT_BUFFER_SIZE,
             context: ContextOverrides::default(),
             analytics_enabled: false,
@@ -123,6 +130,14 @@ impl ResolvedConfig {
 
     pub fn event_buffer_size(&self) -> usize {
         self.event_buffer_size
+    }
+
+    pub fn tool_registry_config(&self, cwd: &Path) -> ToolRegistryConfig {
+        ToolRegistryConfig {
+            context: ToolContext::new(cwd),
+            default_timeout: Duration::from_secs(self.tool_timeout_secs),
+            max_result_bytes: self.tool_max_result_bytes,
+        }
     }
 
     pub fn analytics_enabled(&self) -> bool {
@@ -187,6 +202,16 @@ impl ResolvedConfig {
                 "gateway.request_timeout_secs must be greater than zero".to_string(),
             ));
         }
+        if self.tool_timeout_secs == 0 {
+            return Err(ConfigError::Invalid(
+                "tools.timeout_secs must be greater than zero".to_string(),
+            ));
+        }
+        if self.tool_max_result_bytes == 0 {
+            return Err(ConfigError::Invalid(
+                "tools.max_result_bytes must be greater than zero".to_string(),
+            ));
+        }
         if self.event_buffer_size == 0 {
             return Err(ConfigError::Invalid(
                 "events.buffer_size must be greater than zero".to_string(),
@@ -240,6 +265,7 @@ struct FileConfig {
     provider: Option<ProviderKind>,
     agent: AgentOverrides,
     gateway: GatewayOverrides,
+    tools: ToolsOverrides,
     events: EventOverrides,
     analytics: AnalyticsOverrides,
     context: ContextOverrides,
@@ -256,6 +282,12 @@ impl FileConfig {
         }
         if let Some(request_timeout_secs) = self.gateway.request_timeout_secs {
             config.request_timeout_secs = request_timeout_secs;
+        }
+        if let Some(timeout_secs) = self.tools.timeout_secs {
+            config.tool_timeout_secs = timeout_secs;
+        }
+        if let Some(max_result_bytes) = self.tools.max_result_bytes {
+            config.tool_max_result_bytes = max_result_bytes;
         }
         if let Some(buffer_size) = self.events.buffer_size {
             config.event_buffer_size = buffer_size;
@@ -279,6 +311,13 @@ struct AgentOverrides {
 #[serde(default, deny_unknown_fields)]
 struct GatewayOverrides {
     request_timeout_secs: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ToolsOverrides {
+    timeout_secs: Option<u64>,
+    max_result_bytes: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -347,6 +386,8 @@ struct EnvConfig {
     base_url: Option<String>,
     max_iterations: Option<usize>,
     request_timeout_secs: Option<u64>,
+    tool_timeout_secs: Option<u64>,
+    tool_max_result_bytes: Option<usize>,
     event_buffer_size: Option<usize>,
     analytics_enabled: Option<bool>,
     context_max_tokens: Option<usize>,
@@ -365,6 +406,8 @@ impl EnvConfig {
             base_url: env.var("WINDY_BASE_URL"),
             max_iterations: parse_env(env, "WINDY_MAX_ITERATIONS")?,
             request_timeout_secs: parse_env(env, "WINDY_REQUEST_TIMEOUT_SECS")?,
+            tool_timeout_secs: parse_env(env, "WINDY_TOOL_TIMEOUT_SECS")?,
+            tool_max_result_bytes: parse_env(env, "WINDY_TOOL_MAX_RESULT_BYTES")?,
             event_buffer_size: parse_env(env, "WINDY_EVENT_BUFFER_SIZE")?,
             analytics_enabled: parse_env(env, "WINDY_ANALYTICS")?,
             context_max_tokens: parse_env(env, "WINDY_CONTEXT_MAX_TOKENS")?,
@@ -506,6 +549,12 @@ fn resolve(
     if let Some(request_timeout_secs) = env.request_timeout_secs {
         config.request_timeout_secs = request_timeout_secs;
     }
+    if let Some(timeout_secs) = env.tool_timeout_secs {
+        config.tool_timeout_secs = timeout_secs;
+    }
+    if let Some(max_result_bytes) = env.tool_max_result_bytes {
+        config.tool_max_result_bytes = max_result_bytes;
+    }
     if let Some(event_buffer_size) = env.event_buffer_size {
         config.event_buffer_size = event_buffer_size;
     }
@@ -523,6 +572,12 @@ fn resolve(
     }
     if let Some(request_timeout_secs) = cli.request_timeout_secs {
         config.request_timeout_secs = request_timeout_secs;
+    }
+    if let Some(timeout_secs) = cli.tool_timeout_secs {
+        config.tool_timeout_secs = timeout_secs;
+    }
+    if let Some(max_result_bytes) = cli.tool_max_result_bytes {
+        config.tool_max_result_bytes = max_result_bytes;
     }
     if let Some(event_buffer_size) = cli.event_buffer_size {
         config.event_buffer_size = event_buffer_size;
@@ -582,6 +637,10 @@ mod tests {
         assert_eq!(config.max_iterations, 8);
         assert_eq!(config.request_timeout_secs, 120);
         assert_eq!(config.event_buffer_size, DEFAULT_EVENT_BUFFER_SIZE);
+        let tools = config.tool_registry_config(Path::new("/work"));
+        assert_eq!(tools.context.cwd, Path::new("/work"));
+        assert_eq!(tools.default_timeout, DEFAULT_TOOL_TIMEOUT);
+        assert_eq!(tools.max_result_bytes, DEFAULT_MAX_TOOL_RESULT_BYTES);
         assert!(!config.analytics_enabled());
         assert_eq!(config.context_budget(), DEFAULT_OPENAI_CONTEXT_BUDGET);
         assert_eq!(
@@ -634,6 +693,9 @@ mod tests {
             max_iterations = 3
             [gateway]
             request_timeout_secs = 30
+            [tools]
+            timeout_secs = 15
+            max_result_bytes = 100000
             [events]
             buffer_size = 32
             [context]
@@ -651,6 +713,8 @@ mod tests {
             base_url: Some("http://env/v1".to_string()),
             max_iterations: Some(6),
             request_timeout_secs: Some(60),
+            tool_timeout_secs: Some(20),
+            tool_max_result_bytes: Some(200_000),
             event_buffer_size: Some(64),
             context_max_tokens: Some(24_000),
             reserved_output_tokens: Some(3_000),
@@ -673,6 +737,10 @@ mod tests {
             "9",
             "--request-timeout-secs",
             "90",
+            "--tool-timeout-secs",
+            "25",
+            "--tool-max-result-bytes",
+            "300000",
             "--event-buffer-size",
             "128",
             "--context-max-tokens",
@@ -692,6 +760,9 @@ mod tests {
         assert_eq!(provider.base_url, "http://cli/v1");
         assert_eq!(config.max_iterations, 9);
         assert_eq!(config.request_timeout_secs, 90);
+        let tools = config.tool_registry_config(Path::new("/work"));
+        assert_eq!(tools.default_timeout, Duration::from_secs(25));
+        assert_eq!(tools.max_result_bytes, 300_000);
         assert_eq!(config.event_buffer_size, 128);
         assert_eq!(
             config.context_budget(),
@@ -811,6 +882,11 @@ mod tests {
             ("WINDY_PROVIDER".to_string(), "apfel".to_string()),
             ("WINDY_MODEL".to_string(), "generic".to_string()),
             ("WINDY_MAX_ITERATIONS".to_string(), "11".to_string()),
+            ("WINDY_TOOL_TIMEOUT_SECS".to_string(), "45".to_string()),
+            (
+                "WINDY_TOOL_MAX_RESULT_BYTES".to_string(),
+                "2048".to_string(),
+            ),
             ("WINDY_EVENT_BUFFER_SIZE".to_string(), "128".to_string()),
             ("WINDY_ANALYTICS".to_string(), "true".to_string()),
             ("WINDY_CONTEXT_MAX_TOKENS".to_string(), "12000".to_string()),
@@ -830,6 +906,8 @@ mod tests {
         assert_eq!(config.provider, Some(ProviderKind::Apfel));
         assert_eq!(config.model.as_deref(), Some("generic"));
         assert_eq!(config.max_iterations, Some(11));
+        assert_eq!(config.tool_timeout_secs, Some(45));
+        assert_eq!(config.tool_max_result_bytes, Some(2_048));
         assert_eq!(config.event_buffer_size, Some(128));
         assert_eq!(config.analytics_enabled, Some(true));
         assert_eq!(config.context_max_tokens, Some(12_000));
@@ -897,6 +975,17 @@ mod tests {
         .expect("expected error")
         .to_string();
         assert!(err.contains("events.buffer_size"));
+
+        for (source, field) in [
+            ("[tools]\ntimeout_secs = 0", "tools.timeout_secs"),
+            ("[tools]\nmax_result_bytes = 0", "tools.max_result_bytes"),
+        ] {
+            let err = resolve(&cli(&["windy", "-p", "hello"]), vec![file(source)], env())
+                .err()
+                .expect("expected error")
+                .to_string();
+            assert!(err.contains(field), "unexpected error: {err}");
+        }
 
         let empty_model = file("[providers.openai]\nmodel = \"\"");
         let err = resolve(&cli(&["windy", "-p", "hello"]), vec![empty_model], env())
