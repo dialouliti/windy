@@ -528,11 +528,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn executes_builtin_file_tools_end_to_end() {
+    async fn executes_builtin_tools_end_to_end() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("note.txt"), "before\n").unwrap();
         let tools = ToolRegistry::with_builtins(crate::tools::ToolRegistryConfig {
             context: ToolContext::new(root.path()),
+            bash: crate::tools::bash::BashToolConfig {
+                allow: vec!["printf 'bash-ok'".to_string()],
+                ..crate::tools::bash::BashToolConfig::default()
+            },
             ..crate::tools::ToolRegistryConfig::default()
         })
         .unwrap();
@@ -548,12 +552,16 @@ mod tests {
                 "grep",
                 "{\"pattern\":\"after\",\"path\":\"note.txt\"}",
             )]),
+            calls_response(vec![call(
+                "bash-1",
+                "bash",
+                "{\"command\":\"printf 'bash-ok'\"}",
+            )]),
             text_response("done"),
         ]);
 
-        let result = agent(provider, tools, 4)
-            .run("update and verify note")
-            .await;
+        let mut agent = agent(provider, tools, 5);
+        let result = agent.run("update and verify note").await;
 
         assert_eq!(result.unwrap(), "done");
         assert_eq!(
@@ -561,14 +569,14 @@ mod tests {
             "after\n"
         );
         let state = state.lock().unwrap();
-        assert_eq!(state.requests.len(), 4);
+        assert_eq!(state.requests.len(), 5);
         let names: Vec<&str> = state.requests[0]
             .tools
             .iter()
             .map(|definition| definition.function.name.as_str())
             .collect();
-        assert_eq!(names, ["read", "edit", "grep"]);
-        let results: Vec<&str> = state.requests[3]
+        assert_eq!(names, ["read", "edit", "grep", "bash"]);
+        let results: Vec<&str> = state.requests[4]
             .messages
             .iter()
             .filter(|message| message.role == Role::Tool)
@@ -581,6 +589,8 @@ mod tests {
                 .iter()
                 .any(|result| result.contains("note.txt:1:after"))
         );
+        assert!(results.iter().any(|result| result.contains("bash-ok")));
+        assert_eq!(agent.analytics().tool_summaries()["bash"].calls, 1);
     }
 
     #[tokio::test]

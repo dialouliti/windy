@@ -35,6 +35,18 @@ struct Cli {
     #[arg(long)]
     tool_max_result_bytes: Option<usize>,
     #[arg(long)]
+    bash_policy: Option<crate::tools::bash::BashPolicy>,
+    #[arg(long, value_name = "COMMAND", action = clap::ArgAction::Append)]
+    bash_allow: Option<Vec<String>>,
+    #[arg(long, value_name = "COMMAND", action = clap::ArgAction::Append)]
+    bash_ask: Option<Vec<String>>,
+    #[arg(long, value_name = "COMMAND", action = clap::ArgAction::Append)]
+    bash_deny: Option<Vec<String>>,
+    #[arg(long)]
+    bash_max_stdout_bytes: Option<usize>,
+    #[arg(long)]
+    bash_max_stderr_bytes: Option<usize>,
+    #[arg(long)]
     event_buffer_size: Option<usize>,
     #[arg(long)]
     context_max_tokens: Option<usize>,
@@ -176,6 +188,20 @@ mod tests {
             "45",
             "--tool-max-result-bytes",
             "2048",
+            "--bash-policy",
+            "allow",
+            "--bash-allow",
+            "cargo test",
+            "--bash-allow",
+            "git status",
+            "--bash-ask",
+            "git push",
+            "--bash-deny",
+            "rm -rf /",
+            "--bash-max-stdout-bytes",
+            "4096",
+            "--bash-max-stderr-bytes",
+            "1024",
             "--analytics",
             "-p",
             "hello",
@@ -186,6 +212,15 @@ mod tests {
         assert_eq!(cli.max_iterations, Some(4));
         assert_eq!(cli.tool_timeout_secs, Some(45));
         assert_eq!(cli.tool_max_result_bytes, Some(2048));
+        assert_eq!(cli.bash_policy, Some(crate::tools::bash::BashPolicy::Allow));
+        assert_eq!(
+            cli.bash_allow,
+            Some(vec!["cargo test".to_string(), "git status".to_string()])
+        );
+        assert_eq!(cli.bash_ask, Some(vec!["git push".to_string()]));
+        assert_eq!(cli.bash_deny, Some(vec!["rm -rf /".to_string()]));
+        assert_eq!(cli.bash_max_stdout_bytes, Some(4096));
+        assert_eq!(cli.bash_max_stderr_bytes, Some(1024));
         assert!(cli.analytics);
         assert_eq!(cli.prompt(), "hello");
     }

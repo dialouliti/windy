@@ -6,7 +6,7 @@
 
 ## Текущее состояние
 
-- Cargo-пакет `windy`, edition 2024. Зависимости: `tokio`, `reqwest` (rustls), `serde`/`serde_json`, `thiserror`, `clap`, `toml`, `futures-util`, `uuid`, `tiktoken-rs`, `similar`. Для тестов используется `tempfile`; инструмент `grep` запускает внешний `rg`.
+- Cargo-пакет `windy`, edition 2024. Зависимости: `tokio`, `reqwest` (rustls), `serde`/`serde_json`, `thiserror`, `clap`, `toml`, `futures-util`, `uuid`, `tiktoken-rs`, `similar`, `libc`. Для тестов используется `tempfile`; инструмент `grep` запускает внешний `rg`.
 - `src/main.rs` — тонкая точка входа: делегирует в `cli::run()`.
 - `src/cli/` — разбор аргументов через `clap`, загрузка TOML/env/CLI-конфигурации (`src/cli/config.rs`), запуск tokio-runtime (current_thread) и агентского цикла. Аргументы после `-p` склеиваются в одну строку; опции указываются перед `-p`. Ответ модели печатается в stdout. Коды выхода: `0` — успех, `1` — ошибка конфигурации/выполнения, `2` — неверные CLI-аргументы.
 - Конфигурация: `.windy/config.toml` проекта переопределяет `~/.config/windy/config.toml` (или `$XDG_CONFIG_HOME/windy/config.toml`), затем применяются env и CLI. Явный `--config` заменяет автоматические файлы. Полная схема и приоритеты описаны в `docs/mvp.md`. `OPENAI_API_KEY` поддерживается только через env.
@@ -16,7 +16,7 @@
 - `src/core/context.rs` — контекст-менеджер: полная история и request-view с бюджетом токенов. Для известных OpenAI-моделей используется `tiktoken-rs`, для apfel и неизвестных моделей — Unicode-эвристика. Учитываются системный промпт, схемы инструментов и резерв ответа; большие `ToolResult.content` урезаются с маркером, старые сообщения удаляются без разрыва assistant/tool-групп. Настройки `context.max_tokens`, `context.reserved_output_tokens`, `context.max_tool_result_tokens` имеют provider presets и переопределяются через TOML/env/CLI.
 - `src/core/events.rs` — `EventBus` на bounded `tokio::sync::broadcast`, serde-события с `agent_id` / `session_id`, `sequence` и `timestamp_ms`. Переполнение не блокирует агента и сообщается подписчику через `Lagged`; CLI пока не выводит события. Размер очереди настраивается (`events.buffer_size`, `WINDY_EVENT_BUFFER_SIZE`, `--event-buffer-size`), по умолчанию 256.
 - `src/core/gateway/` — model gateway: трейт `Provider` с `chat_stream()` и собирающим `chat()`, OpenAI-совместимый SSE-провайдер (`OpenAiProvider`, формат `/chat/completions`), схемы инструментов и сообщения `assistant.tool_calls` / `role=tool`. Gateway получает готовый `OpenAiConfig` и не читает env; HTTP-таймаут по умолчанию 120 секунд. Провайдеры `openai` и `apfel` выбираются в CLI. Smoke-проверка apfel: `cargo run --example gateway_smoke`.
-- `src/tools/` — Tool runtime: асинхронный трейт `Tool`, `ToolRegistry`, `ToolContext` с рабочим каталогом, JSON-схемы параметров и структурированный `ToolResult`. Выполнение ограничено общим таймаутом 30 секунд (инструмент может переопределить) и байтовым лимитом результата 1 МиБ; обе настройки доступны через TOML/env/CLI. Таймаут возвращается модели как ошибка инструмента, отмена выполняется уничтожением future. CLI регистрирует `read` / `edit` / `grep`: пути ограничены каноническим `cwd`, файлы UTF-8 до 10 МиБ, edit поддерживает уникальную точечную замену и полную запись с атомарным rename и unified diff, grep использует внешний `rg` с `kill_on_drop`.
+- `src/tools/` — Tool runtime: асинхронный трейт `Tool`, `ToolRegistry`, `ToolContext` с рабочим каталогом, JSON-схемы параметров и структурированный `ToolResult`. Выполнение ограничено общим таймаутом 30 секунд (инструмент может переопределить) и байтовым лимитом результата 1 МиБ; обе настройки доступны через TOML/env/CLI. Таймаут возвращается модели как ошибка инструмента, отмена выполняется уничтожением future. CLI регистрирует `read` / `edit` / `grep` / `bash`: пути файловых инструментов ограничены каноническим `cwd`, файлы UTF-8 до 10 МиБ, edit поддерживает уникальную точечную замену и полную запись с атомарным rename и unified diff, grep использует внешний `rg` с `kill_on_drop`. Bash запускает `/bin/sh -c` в `cwd` с наследуемым env; exact-правила `deny` → `ask` → `allow` → `default_policy` настраиваются через `[tools.bash]`, env и CLI, по умолчанию `ask` отклоняет команду без spawn. Stdout/stderr ограничены отдельно (1 МиБ / 64 КиБ), таймаут, drop и переполнение вывода завершают Unix process group через `SIGKILL`.
 
 ## Структура проекта
 
@@ -34,7 +34,7 @@ src/
 
 - `cli/` — разбор аргументов, быстрый headless-запуск, вывод событий агента в stdout/stderr. Не содержит логики цикла и инструментов.
 - `core/` — agent loop (запрос к модели → вызов инструментов → повтор до завершения), event bus для событий и стриминга, контекст-менеджер (история диалога, системный промпт, бюджет токенов).
-- `tools/` — runtime (`Tool`, реестр, схемы и результаты), встроенные `read` / `edit` / `grep`, атомарные edit-стратегии; далее `bash`.
+- `tools/` — runtime (`Tool`, реестр, схемы и результаты), встроенные `read` / `edit` / `grep` / `bash`, атомарные edit-стратегии и политика разрешений команд.
 
 ## Команды
 

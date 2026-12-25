@@ -19,6 +19,7 @@ use crate::core::{
 };
 use crate::tools::{
     DEFAULT_MAX_TOOL_RESULT_BYTES, DEFAULT_TOOL_TIMEOUT, ToolContext, ToolRegistryConfig,
+    bash::{BashPolicy, BashToolConfig},
 };
 
 const DEFAULT_MAX_ITERATIONS: usize = 8;
@@ -91,6 +92,7 @@ pub struct ResolvedConfig {
     request_timeout_secs: u64,
     tool_timeout_secs: u64,
     tool_max_result_bytes: usize,
+    bash: BashToolConfig,
     event_buffer_size: usize,
     context: ContextOverrides,
     analytics_enabled: bool,
@@ -107,6 +109,7 @@ impl Default for ResolvedConfig {
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             tool_timeout_secs: DEFAULT_TOOL_TIMEOUT.as_secs(),
             tool_max_result_bytes: DEFAULT_MAX_TOOL_RESULT_BYTES,
+            bash: BashToolConfig::default(),
             event_buffer_size: DEFAULT_EVENT_BUFFER_SIZE,
             context: ContextOverrides::default(),
             analytics_enabled: false,
@@ -137,6 +140,7 @@ impl ResolvedConfig {
             context: ToolContext::new(cwd),
             default_timeout: Duration::from_secs(self.tool_timeout_secs),
             max_result_bytes: self.tool_max_result_bytes,
+            bash: self.bash.clone(),
         }
     }
 
@@ -210,6 +214,16 @@ impl ResolvedConfig {
         if self.tool_max_result_bytes == 0 {
             return Err(ConfigError::Invalid(
                 "tools.max_result_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if self.bash.max_stdout_bytes == 0 {
+            return Err(ConfigError::Invalid(
+                "tools.bash.max_stdout_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if self.bash.max_stderr_bytes == 0 {
+            return Err(ConfigError::Invalid(
+                "tools.bash.max_stderr_bytes must be greater than zero".to_string(),
             ));
         }
         if self.event_buffer_size == 0 {
@@ -289,6 +303,7 @@ impl FileConfig {
         if let Some(max_result_bytes) = self.tools.max_result_bytes {
             config.tool_max_result_bytes = max_result_bytes;
         }
+        self.tools.bash.apply(&mut config.bash);
         if let Some(buffer_size) = self.events.buffer_size {
             config.event_buffer_size = buffer_size;
         }
@@ -318,6 +333,41 @@ struct GatewayOverrides {
 struct ToolsOverrides {
     timeout_secs: Option<u64>,
     max_result_bytes: Option<usize>,
+    bash: BashOverrides,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct BashOverrides {
+    default_policy: Option<BashPolicy>,
+    allow: Option<Vec<String>>,
+    ask: Option<Vec<String>>,
+    deny: Option<Vec<String>>,
+    max_stdout_bytes: Option<usize>,
+    max_stderr_bytes: Option<usize>,
+}
+
+impl BashOverrides {
+    fn apply(self, target: &mut BashToolConfig) {
+        if let Some(default_policy) = self.default_policy {
+            target.default_policy = default_policy;
+        }
+        if let Some(allow) = self.allow {
+            target.allow = allow;
+        }
+        if let Some(ask) = self.ask {
+            target.ask = ask;
+        }
+        if let Some(deny) = self.deny {
+            target.deny = deny;
+        }
+        if let Some(max_stdout_bytes) = self.max_stdout_bytes {
+            target.max_stdout_bytes = max_stdout_bytes;
+        }
+        if let Some(max_stderr_bytes) = self.max_stderr_bytes {
+            target.max_stderr_bytes = max_stderr_bytes;
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -388,6 +438,12 @@ struct EnvConfig {
     request_timeout_secs: Option<u64>,
     tool_timeout_secs: Option<u64>,
     tool_max_result_bytes: Option<usize>,
+    bash_policy: Option<BashPolicy>,
+    bash_allow: Option<Vec<String>>,
+    bash_ask: Option<Vec<String>>,
+    bash_deny: Option<Vec<String>>,
+    bash_max_stdout_bytes: Option<usize>,
+    bash_max_stderr_bytes: Option<usize>,
     event_buffer_size: Option<usize>,
     analytics_enabled: Option<bool>,
     context_max_tokens: Option<usize>,
@@ -408,6 +464,12 @@ impl EnvConfig {
             request_timeout_secs: parse_env(env, "WINDY_REQUEST_TIMEOUT_SECS")?,
             tool_timeout_secs: parse_env(env, "WINDY_TOOL_TIMEOUT_SECS")?,
             tool_max_result_bytes: parse_env(env, "WINDY_TOOL_MAX_RESULT_BYTES")?,
+            bash_policy: parse_env(env, "WINDY_BASH_POLICY")?,
+            bash_allow: parse_string_list_env(env, "WINDY_BASH_ALLOW")?,
+            bash_ask: parse_string_list_env(env, "WINDY_BASH_ASK")?,
+            bash_deny: parse_string_list_env(env, "WINDY_BASH_DENY")?,
+            bash_max_stdout_bytes: parse_env(env, "WINDY_BASH_MAX_STDOUT_BYTES")?,
+            bash_max_stderr_bytes: parse_env(env, "WINDY_BASH_MAX_STDERR_BYTES")?,
             event_buffer_size: parse_env(env, "WINDY_EVENT_BUFFER_SIZE")?,
             analytics_enabled: parse_env(env, "WINDY_ANALYTICS")?,
             context_max_tokens: parse_env(env, "WINDY_CONTEXT_MAX_TOKENS")?,
@@ -452,6 +514,21 @@ where
                     value,
                     reason: err.to_string(),
                 })
+        })
+        .transpose()
+}
+
+fn parse_string_list_env(
+    env: &impl Environment,
+    name: &str,
+) -> Result<Option<Vec<String>>, ConfigError> {
+    env.var(name)
+        .map(|value| {
+            serde_json::from_str(&value).map_err(|error| ConfigError::InvalidEnv {
+                name: name.to_string(),
+                value,
+                reason: format!("expected a JSON array of strings: {error}"),
+            })
         })
         .transpose()
 }
@@ -555,6 +632,15 @@ fn resolve(
     if let Some(max_result_bytes) = env.tool_max_result_bytes {
         config.tool_max_result_bytes = max_result_bytes;
     }
+    BashOverrides {
+        default_policy: env.bash_policy,
+        allow: env.bash_allow,
+        ask: env.bash_ask,
+        deny: env.bash_deny,
+        max_stdout_bytes: env.bash_max_stdout_bytes,
+        max_stderr_bytes: env.bash_max_stderr_bytes,
+    }
+    .apply(&mut config.bash);
     if let Some(event_buffer_size) = env.event_buffer_size {
         config.event_buffer_size = event_buffer_size;
     }
@@ -579,6 +665,15 @@ fn resolve(
     if let Some(max_result_bytes) = cli.tool_max_result_bytes {
         config.tool_max_result_bytes = max_result_bytes;
     }
+    BashOverrides {
+        default_policy: cli.bash_policy,
+        allow: cli.bash_allow.clone(),
+        ask: cli.bash_ask.clone(),
+        deny: cli.bash_deny.clone(),
+        max_stdout_bytes: cli.bash_max_stdout_bytes,
+        max_stderr_bytes: cli.bash_max_stderr_bytes,
+    }
+    .apply(&mut config.bash);
     if let Some(event_buffer_size) = cli.event_buffer_size {
         config.event_buffer_size = event_buffer_size;
     }
@@ -641,6 +736,8 @@ mod tests {
         assert_eq!(tools.context.cwd, Path::new("/work"));
         assert_eq!(tools.default_timeout, DEFAULT_TOOL_TIMEOUT);
         assert_eq!(tools.max_result_bytes, DEFAULT_MAX_TOOL_RESULT_BYTES);
+        assert_eq!(tools.bash, BashToolConfig::default());
+        assert_eq!(tools.bash.default_policy, BashPolicy::Ask);
         assert!(!config.analytics_enabled());
         assert_eq!(config.context_budget(), DEFAULT_OPENAI_CONTEXT_BUDGET);
         assert_eq!(
@@ -816,6 +913,62 @@ mod tests {
     }
 
     #[test]
+    fn bash_uses_file_env_and_cli_priority() {
+        let user = file(
+            r#"
+            [tools.bash]
+            default_policy = "deny"
+            allow = ["user"]
+            ask = ["user-ask"]
+            deny = ["user-deny"]
+            max_stdout_bytes = 1000
+            max_stderr_bytes = 500
+            "#,
+        );
+        let project = file(
+            r#"
+            [tools.bash]
+            default_policy = "allow"
+            allow = ["project"]
+            deny = ["project-deny"]
+            max_stdout_bytes = 2000
+            "#,
+        );
+        let env = EnvConfig {
+            bash_policy: Some(BashPolicy::Ask),
+            bash_allow: Some(vec!["env".to_string()]),
+            bash_deny: Some(vec!["env-deny".to_string()]),
+            bash_max_stdout_bytes: Some(3000),
+            bash_max_stderr_bytes: Some(1500),
+            ..env()
+        };
+        let cli = cli(&[
+            "windy",
+            "--bash-policy",
+            "allow",
+            "--bash-allow",
+            "cli-one",
+            "--bash-allow",
+            "cli-two",
+            "--bash-ask",
+            "cli-ask",
+            "--bash-max-stdout-bytes",
+            "4000",
+            "-p",
+            "hello",
+        ]);
+
+        let config = resolve(&cli, vec![user, project], env).unwrap();
+
+        assert_eq!(config.bash.default_policy, BashPolicy::Allow);
+        assert_eq!(config.bash.allow, ["cli-one", "cli-two"]);
+        assert_eq!(config.bash.ask, ["cli-ask"]);
+        assert_eq!(config.bash.deny, ["env-deny"]);
+        assert_eq!(config.bash.max_stdout_bytes, 4000);
+        assert_eq!(config.bash.max_stderr_bytes, 1500);
+    }
+
+    #[test]
     fn legacy_env_overrides_selected_provider_file() {
         let file = file(
             r#"
@@ -887,6 +1040,21 @@ mod tests {
                 "WINDY_TOOL_MAX_RESULT_BYTES".to_string(),
                 "2048".to_string(),
             ),
+            ("WINDY_BASH_POLICY".to_string(), "allow".to_string()),
+            (
+                "WINDY_BASH_ALLOW".to_string(),
+                "[\"cargo test\",\"git status\"]".to_string(),
+            ),
+            ("WINDY_BASH_ASK".to_string(), "[\"git push\"]".to_string()),
+            ("WINDY_BASH_DENY".to_string(), "[\"rm -rf /\"]".to_string()),
+            (
+                "WINDY_BASH_MAX_STDOUT_BYTES".to_string(),
+                "4096".to_string(),
+            ),
+            (
+                "WINDY_BASH_MAX_STDERR_BYTES".to_string(),
+                "1024".to_string(),
+            ),
             ("WINDY_EVENT_BUFFER_SIZE".to_string(), "128".to_string()),
             ("WINDY_ANALYTICS".to_string(), "true".to_string()),
             ("WINDY_CONTEXT_MAX_TOKENS".to_string(), "12000".to_string()),
@@ -908,6 +1076,12 @@ mod tests {
         assert_eq!(config.max_iterations, Some(11));
         assert_eq!(config.tool_timeout_secs, Some(45));
         assert_eq!(config.tool_max_result_bytes, Some(2_048));
+        assert_eq!(config.bash_policy, Some(BashPolicy::Allow));
+        assert_eq!(config.bash_allow.unwrap(), ["cargo test", "git status"]);
+        assert_eq!(config.bash_ask.unwrap(), ["git push"]);
+        assert_eq!(config.bash_deny.unwrap(), ["rm -rf /"]);
+        assert_eq!(config.bash_max_stdout_bytes, Some(4096));
+        assert_eq!(config.bash_max_stderr_bytes, Some(1024));
         assert_eq!(config.event_buffer_size, Some(128));
         assert_eq!(config.analytics_enabled, Some(true));
         assert_eq!(config.context_max_tokens, Some(12_000));
@@ -926,6 +1100,16 @@ mod tests {
             .to_string();
 
         assert!(err.contains("WINDY_REQUEST_TIMEOUT_SECS=soon"));
+    }
+
+    #[test]
+    fn invalid_bash_list_env_names_the_variable() {
+        let env = BTreeMap::from([("WINDY_BASH_ALLOW".to_string(), "cargo test".to_string())]);
+
+        let error = EnvConfig::read(&env).err().expect("expected error");
+
+        assert!(error.to_string().contains("WINDY_BASH_ALLOW=cargo test"));
+        assert!(error.to_string().contains("JSON array of strings"));
     }
 
     #[test]
@@ -979,6 +1163,14 @@ mod tests {
         for (source, field) in [
             ("[tools]\ntimeout_secs = 0", "tools.timeout_secs"),
             ("[tools]\nmax_result_bytes = 0", "tools.max_result_bytes"),
+            (
+                "[tools.bash]\nmax_stdout_bytes = 0",
+                "tools.bash.max_stdout_bytes",
+            ),
+            (
+                "[tools.bash]\nmax_stderr_bytes = 0",
+                "tools.bash.max_stderr_bytes",
+            ),
         ] {
             let err = resolve(&cli(&["windy", "-p", "hello"]), vec![file(source)], env())
                 .err()

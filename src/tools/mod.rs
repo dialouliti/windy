@@ -1,8 +1,10 @@
+pub mod bash;
 mod edit;
 mod grep;
 mod path;
 mod read;
 
+use bash::BashToolConfig;
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -56,6 +58,7 @@ pub struct ToolRegistryConfig {
     pub context: ToolContext,
     pub default_timeout: Duration,
     pub max_result_bytes: usize,
+    pub bash: BashToolConfig,
 }
 
 impl Default for ToolRegistryConfig {
@@ -64,6 +67,7 @@ impl Default for ToolRegistryConfig {
             context: ToolContext::default(),
             default_timeout: DEFAULT_TOOL_TIMEOUT,
             max_result_bytes: DEFAULT_MAX_TOOL_RESULT_BYTES,
+            bash: BashToolConfig::default(),
         }
     }
 }
@@ -179,10 +183,12 @@ impl ToolRegistry {
     }
 
     pub fn with_builtins(config: ToolRegistryConfig) -> Result<Self, ToolError> {
+        let bash_config = config.bash.clone();
         let mut registry = Self::with_config(config);
         registry.register(read::ReadTool)?;
         registry.register(edit::EditTool)?;
         registry.register(grep::GrepTool::new())?;
+        registry.register(bash::BashTool::new(bash_config))?;
         Ok(registry)
     }
 
@@ -385,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_exposes_file_tools() {
+    fn builtin_registry_exposes_builtin_tools() {
         let registry = ToolRegistry::with_builtins(ToolRegistryConfig::default()).unwrap();
         let names: Vec<String> = registry
             .definitions()
@@ -393,7 +399,7 @@ mod tests {
             .map(|definition| definition.function.name)
             .collect();
 
-        assert_eq!(names, ["read", "edit", "grep"]);
+        assert_eq!(names, ["read", "edit", "grep", "bash"]);
     }
 
     #[test]
