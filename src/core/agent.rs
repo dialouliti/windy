@@ -528,6 +528,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn executes_builtin_file_tools_end_to_end() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("note.txt"), "before\n").unwrap();
+        let tools = ToolRegistry::with_builtins(crate::tools::ToolRegistryConfig {
+            context: ToolContext::new(root.path()),
+            ..crate::tools::ToolRegistryConfig::default()
+        })
+        .unwrap();
+        let (provider, state) = ScriptedProvider::new(vec![
+            calls_response(vec![call(
+                "edit-1",
+                "edit",
+                "{\"path\":\"note.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}",
+            )]),
+            calls_response(vec![call("read-1", "read", "{\"path\":\"note.txt\"}")]),
+            calls_response(vec![call(
+                "grep-1",
+                "grep",
+                "{\"pattern\":\"after\",\"path\":\"note.txt\"}",
+            )]),
+            text_response("done"),
+        ]);
+
+        let result = agent(provider, tools, 4)
+            .run("update and verify note")
+            .await;
+
+        assert_eq!(result.unwrap(), "done");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("note.txt")).unwrap(),
+            "after\n"
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.requests.len(), 4);
+        let names: Vec<&str> = state.requests[0]
+            .tools
+            .iter()
+            .map(|definition| definition.function.name.as_str())
+            .collect();
+        assert_eq!(names, ["read", "edit", "grep"]);
+        let results: Vec<&str> = state.requests[3]
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .map(|message| message.content.as_deref().unwrap())
+            .collect();
+        assert!(results.iter().any(|result| result.contains("+after")));
+        assert!(results.iter().any(|result| result.contains("1 | after")));
+        assert!(
+            results
+                .iter()
+                .any(|result| result.contains("note.txt:1:after"))
+        );
+    }
+
+    #[tokio::test]
     async fn executes_multiple_calls_sequentially_and_preserves_assistant_text() {
         let calls = Arc::new(Mutex::new(vec![]));
         let mut tools = ToolRegistry::new();

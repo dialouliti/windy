@@ -1,3 +1,8 @@
+mod edit;
+mod grep;
+mod path;
+mod read;
+
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -171,6 +176,14 @@ impl ToolRegistry {
             tools: Vec::new(),
             config,
         }
+    }
+
+    pub fn with_builtins(config: ToolRegistryConfig) -> Result<Self, ToolError> {
+        let mut registry = Self::with_config(config);
+        registry.register(read::ReadTool)?;
+        registry.register(edit::EditTool)?;
+        registry.register(grep::GrepTool::new())?;
+        Ok(registry)
     }
 
     pub fn register<T: Tool + 'static>(&mut self, tool: T) -> Result<(), ToolError> {
@@ -369,6 +382,18 @@ mod tests {
                 std::future::pending().await
             })
         }
+    }
+
+    #[test]
+    fn builtin_registry_exposes_file_tools() {
+        let registry = ToolRegistry::with_builtins(ToolRegistryConfig::default()).unwrap();
+        let names: Vec<String> = registry
+            .definitions()
+            .into_iter()
+            .map(|definition| definition.function.name)
+            .collect();
+
+        assert_eq!(names, ["read", "edit", "grep"]);
     }
 
     #[test]

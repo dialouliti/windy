@@ -111,6 +111,13 @@ async fn run_inner(prompt: &str, config: &config::ResolvedConfig, cwd: &Path) ->
             return ExitCode::FAILURE;
         }
     };
+    let tools = match ToolRegistry::with_builtins(config.tool_registry_config(cwd)) {
+        Ok(tools) => tools,
+        Err(err) => {
+            eprintln!("failed to register tools: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let agent_config = AgentConfig {
         model: provider.model().to_string(),
         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
@@ -120,7 +127,7 @@ async fn run_inner(prompt: &str, config: &config::ResolvedConfig, cwd: &Path) ->
     };
     let mut agent = Agent::new(
         provider,
-        ToolRegistry::with_config(config.tool_registry_config(cwd)),
+        tools,
         agent_config,
         events,
         AgentIdentity::new(AgentId::generate(), SessionId::generate()),
