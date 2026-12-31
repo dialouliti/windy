@@ -23,6 +23,7 @@ use crate::tools::{
 };
 
 const DEFAULT_MAX_ITERATIONS: usize = 8;
+const DEFAULT_AGENT_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
@@ -89,6 +90,7 @@ struct ProviderSettings {
 pub struct ResolvedConfig {
     provider: ProviderKind,
     max_iterations: usize,
+    agent_timeout_secs: u64,
     request_timeout_secs: u64,
     tool_timeout_secs: u64,
     tool_max_result_bytes: usize,
@@ -106,6 +108,7 @@ impl Default for ResolvedConfig {
         Self {
             provider: ProviderKind::Openai,
             max_iterations: DEFAULT_MAX_ITERATIONS,
+            agent_timeout_secs: DEFAULT_AGENT_TIMEOUT_SECS,
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             tool_timeout_secs: DEFAULT_TOOL_TIMEOUT.as_secs(),
             tool_max_result_bytes: DEFAULT_MAX_TOOL_RESULT_BYTES,
@@ -129,6 +132,10 @@ impl Default for ResolvedConfig {
 impl ResolvedConfig {
     pub fn max_iterations(&self) -> usize {
         self.max_iterations
+    }
+
+    pub fn agent_timeout_secs(&self) -> u64 {
+        self.agent_timeout_secs
     }
 
     pub fn event_buffer_size(&self) -> usize {
@@ -199,6 +206,11 @@ impl ResolvedConfig {
         if self.max_iterations == 0 {
             return Err(ConfigError::Invalid(
                 "agent.max_iterations must be greater than zero".to_string(),
+            ));
+        }
+        if self.agent_timeout_secs == 0 {
+            return Err(ConfigError::Invalid(
+                "agent.timeout_secs must be greater than zero".to_string(),
             ));
         }
         if self.request_timeout_secs == 0 {
@@ -294,6 +306,9 @@ impl FileConfig {
         if let Some(max_iterations) = self.agent.max_iterations {
             config.max_iterations = max_iterations;
         }
+        if let Some(timeout_secs) = self.agent.timeout_secs {
+            config.agent_timeout_secs = timeout_secs;
+        }
         if let Some(request_timeout_secs) = self.gateway.request_timeout_secs {
             config.request_timeout_secs = request_timeout_secs;
         }
@@ -320,6 +335,7 @@ impl FileConfig {
 #[serde(default, deny_unknown_fields)]
 struct AgentOverrides {
     max_iterations: Option<usize>,
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -435,6 +451,7 @@ struct EnvConfig {
     model: Option<String>,
     base_url: Option<String>,
     max_iterations: Option<usize>,
+    agent_timeout_secs: Option<u64>,
     request_timeout_secs: Option<u64>,
     tool_timeout_secs: Option<u64>,
     tool_max_result_bytes: Option<usize>,
@@ -461,6 +478,7 @@ impl EnvConfig {
             model: env.var("WINDY_MODEL"),
             base_url: env.var("WINDY_BASE_URL"),
             max_iterations: parse_env(env, "WINDY_MAX_ITERATIONS")?,
+            agent_timeout_secs: parse_env(env, "WINDY_AGENT_TIMEOUT_SECS")?,
             request_timeout_secs: parse_env(env, "WINDY_REQUEST_TIMEOUT_SECS")?,
             tool_timeout_secs: parse_env(env, "WINDY_TOOL_TIMEOUT_SECS")?,
             tool_max_result_bytes: parse_env(env, "WINDY_TOOL_MAX_RESULT_BYTES")?,
@@ -623,6 +641,9 @@ fn resolve(
     if let Some(max_iterations) = env.max_iterations {
         config.max_iterations = max_iterations;
     }
+    if let Some(timeout_secs) = env.agent_timeout_secs {
+        config.agent_timeout_secs = timeout_secs;
+    }
     if let Some(request_timeout_secs) = env.request_timeout_secs {
         config.request_timeout_secs = request_timeout_secs;
     }
@@ -655,6 +676,9 @@ fn resolve(
     .apply(&mut config.context);
     if let Some(max_iterations) = cli.max_iterations {
         config.max_iterations = max_iterations;
+    }
+    if let Some(timeout_secs) = cli.agent_timeout_secs {
+        config.agent_timeout_secs = timeout_secs;
     }
     if let Some(request_timeout_secs) = cli.request_timeout_secs {
         config.request_timeout_secs = request_timeout_secs;
@@ -730,6 +754,7 @@ mod tests {
 
         assert_eq!(config.provider, ProviderKind::Openai);
         assert_eq!(config.max_iterations, 8);
+        assert_eq!(config.agent_timeout_secs, 600);
         assert_eq!(config.request_timeout_secs, 120);
         assert_eq!(config.event_buffer_size, DEFAULT_EVENT_BUFFER_SIZE);
         let tools = config.tool_registry_config(Path::new("/work"));
@@ -788,6 +813,7 @@ mod tests {
             provider = "openai"
             [agent]
             max_iterations = 3
+            timeout_secs = 300
             [gateway]
             request_timeout_secs = 30
             [tools]
@@ -809,6 +835,7 @@ mod tests {
             model: Some("env-model".to_string()),
             base_url: Some("http://env/v1".to_string()),
             max_iterations: Some(6),
+            agent_timeout_secs: Some(400),
             request_timeout_secs: Some(60),
             tool_timeout_secs: Some(20),
             tool_max_result_bytes: Some(200_000),
@@ -832,6 +859,8 @@ mod tests {
             "http://cli/v1",
             "--max-iterations",
             "9",
+            "--agent-timeout-secs",
+            "500",
             "--request-timeout-secs",
             "90",
             "--tool-timeout-secs",
@@ -856,6 +885,7 @@ mod tests {
         assert_eq!(provider.model, "cli-model");
         assert_eq!(provider.base_url, "http://cli/v1");
         assert_eq!(config.max_iterations, 9);
+        assert_eq!(config.agent_timeout_secs, 500);
         assert_eq!(config.request_timeout_secs, 90);
         let tools = config.tool_registry_config(Path::new("/work"));
         assert_eq!(tools.default_timeout, Duration::from_secs(25));
@@ -1035,6 +1065,7 @@ mod tests {
             ("WINDY_PROVIDER".to_string(), "apfel".to_string()),
             ("WINDY_MODEL".to_string(), "generic".to_string()),
             ("WINDY_MAX_ITERATIONS".to_string(), "11".to_string()),
+            ("WINDY_AGENT_TIMEOUT_SECS".to_string(), "700".to_string()),
             ("WINDY_TOOL_TIMEOUT_SECS".to_string(), "45".to_string()),
             (
                 "WINDY_TOOL_MAX_RESULT_BYTES".to_string(),
@@ -1074,6 +1105,7 @@ mod tests {
         assert_eq!(config.provider, Some(ProviderKind::Apfel));
         assert_eq!(config.model.as_deref(), Some("generic"));
         assert_eq!(config.max_iterations, Some(11));
+        assert_eq!(config.agent_timeout_secs, Some(700));
         assert_eq!(config.tool_timeout_secs, Some(45));
         assert_eq!(config.tool_max_result_bytes, Some(2_048));
         assert_eq!(config.bash_policy, Some(BashPolicy::Allow));
@@ -1161,6 +1193,7 @@ mod tests {
         assert!(err.contains("events.buffer_size"));
 
         for (source, field) in [
+            ("[agent]\ntimeout_secs = 0", "agent.timeout_secs"),
             ("[tools]\ntimeout_secs = 0", "tools.timeout_secs"),
             ("[tools]\nmax_result_bytes = 0", "tools.max_result_bytes"),
             (

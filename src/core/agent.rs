@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{future::Future, time::Instant};
 
 use futures_util::StreamExt;
 use thiserror::Error;
@@ -19,6 +19,12 @@ pub enum AgentError {
     EmptyResponse,
     #[error("agent did not finish within {max_iterations} iterations")]
     MaxIterations { max_iterations: usize },
+    #[error("agent exceeded its deadline of {timeout_secs} seconds")]
+    DeadlineExceeded { timeout_secs: u64 },
+    #[error("agent interrupted by {signal}")]
+    Interrupted { signal: &'static str },
+    #[error("failed to monitor cancellation: {0}")]
+    CancellationSetup(String),
 }
 
 pub struct AgentConfig {
@@ -66,13 +72,29 @@ impl<P: Provider> Agent<P> {
         }
     }
 
+    #[allow(dead_code)] // используется вызывающим кодом и тестами
     pub async fn run(&mut self, prompt: &str) -> Result<String, AgentError> {
+        self.run_with_cancellation(prompt, std::future::pending())
+            .await
+    }
+
+    pub async fn run_with_cancellation<F>(
+        &mut self,
+        prompt: &str,
+        cancellation: F,
+    ) -> Result<String, AgentError>
+    where
+        F: Future<Output = AgentError>,
+    {
         self.analytics = AnalyticsReport::default();
         let started = Instant::now();
         self.history.push_user(prompt);
         self.emit(AgentEventKind::AgentStarted);
 
-        let result = self.run_inner().await;
+        let result = tokio::select! {
+            result = self.run_inner() => result,
+            error = cancellation => Err(error),
+        };
         self.analytics.finish(started.elapsed(), result.is_err());
         match result {
             Ok(response) => {
@@ -255,6 +277,14 @@ mod tests {
                 .pop_front()
                 .expect("unexpected chat request")?;
             Ok(Box::pin(futures_util::stream::iter(chunks)))
+        }
+    }
+
+    struct PendingProvider;
+
+    impl Provider for PendingProvider {
+        async fn chat_stream(&self, _request: &ChatRequest) -> Result<ChatStream, GatewayError> {
+            Ok(Box::pin(futures_util::stream::pending()))
         }
     }
 
@@ -766,6 +796,53 @@ mod tests {
         assert_eq!(call_id, "call-1");
         assert!(result.is_error);
         assert!(result.content.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_finishes_analytics_and_publishes_failure() {
+        let events = EventBus::new();
+        let mut receiver = events.subscribe();
+        let mut agent = Agent::new(
+            PendingProvider,
+            ToolRegistry::new(),
+            AgentConfig {
+                model: "test-model".to_string(),
+                system_prompt: "system".to_string(),
+                context_budget: ContextBudget {
+                    max_tokens: 100_000,
+                    reserved_output_tokens: 1_000,
+                    max_tool_result_tokens: 4_096,
+                },
+                token_counter: TokenCounter::heuristic(),
+                max_iterations: 8,
+            },
+            events,
+            AgentIdentity::new(AgentId::from("agent-1"), SessionId::from("session-1")),
+        );
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            agent.run_with_cancellation("prompt", async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                AgentError::DeadlineExceeded { timeout_secs: 1 }
+            }),
+        )
+        .await
+        .expect("cancellation should finish")
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            AgentError::DeadlineExceeded { timeout_secs: 1 }
+        ));
+        assert!(agent.analytics().is_error);
+        receiver.recv().await.unwrap();
+        receiver.recv().await.unwrap();
+        let failed = receiver.recv().await.unwrap();
+        assert!(matches!(
+            failed.kind,
+            AgentEventKind::AgentFailed { error } if error.contains("deadline")
+        ));
     }
 
     #[tokio::test]

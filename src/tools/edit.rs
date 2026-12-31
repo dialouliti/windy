@@ -42,27 +42,24 @@ impl Tool for EditTool {
             "Edit a UTF-8 file atomically and return a unified diff. Use either one exact replacement or a full-file write.",
             json!({
                 "type": "object",
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string" },
-                            "old_string": { "type": "string", "minLength": 1 },
-                            "new_string": { "type": "string" }
-                        },
-                        "required": ["path", "old_string", "new_string"],
-                        "additionalProperties": false
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_string": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Text to replace exactly once; use together with new_string"
                     },
-                    {
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string" },
-                            "content": { "type": "string" }
-                        },
-                        "required": ["path", "content"],
-                        "additionalProperties": false
+                    "new_string": {
+                        "type": "string",
+                        "description": "Replacement text; use together with old_string"
                     },
-                ],
+                    "content": {
+                        "type": "string",
+                        "description": "Complete file content; use instead of old_string and new_string"
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
             }),
         )
     }
@@ -291,6 +288,39 @@ mod tests {
 
     async fn execute(registry: &ToolRegistry, arguments: Value) -> ToolResult {
         registry.execute("edit", &arguments.to_string()).await
+    }
+
+    #[test]
+    fn exposes_openai_compatible_object_schema() {
+        let definition = EditTool.definition();
+        let parameters = definition.function.parameters;
+
+        assert_eq!(parameters["type"], "object");
+        assert_eq!(parameters["required"], json!(["path"]));
+        assert_eq!(parameters["additionalProperties"], false);
+        assert!(parameters.get("oneOf").is_none());
+        assert!(parameters.get("anyOf").is_none());
+        assert!(parameters.get("allOf").is_none());
+        for property in ["path", "old_string", "new_string", "content"] {
+            assert!(parameters["properties"].get(property).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_incomplete_and_mixed_edit_forms() {
+        let root = tempdir().unwrap();
+        let registry = registry(root.path());
+
+        for arguments in [
+            json!({"path": "note.txt"}),
+            json!({"path": "note.txt", "old_string": "before"}),
+            json!({"path": "note.txt", "content": "content", "old_string": "before", "new_string": "after"}),
+        ] {
+            let result = execute(&registry, arguments).await;
+            assert!(result.is_error);
+            assert!(result.content.contains("invalid edit arguments"));
+        }
+        assert!(!root.path().join("note.txt").exists());
     }
 
     #[tokio::test]

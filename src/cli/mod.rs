@@ -1,15 +1,19 @@
 mod analytics;
 mod config;
+mod output;
 
 use std::{
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
 use clap::Parser;
+use thiserror::Error;
 
 use crate::core::{
-    agent::{Agent, AgentConfig},
+    agent::{Agent, AgentConfig, AgentError},
     events::{AgentId, AgentIdentity, EventBus, SessionId},
     gateway::OpenAiProvider,
 };
@@ -28,6 +32,8 @@ struct Cli {
     base_url: Option<String>,
     #[arg(long)]
     max_iterations: Option<usize>,
+    #[arg(long)]
+    agent_timeout_secs: Option<u64>,
     #[arg(long)]
     request_timeout_secs: Option<u64>,
     #[arg(long)]
@@ -56,16 +62,70 @@ struct Cli {
     max_tool_result_tokens: Option<usize>,
     #[arg(long)]
     analytics: bool,
+    #[arg(long, conflicts_with = "output_format")]
+    stream: bool,
+    #[arg(long, value_enum, default_value_t)]
+    output_format: output::OutputFormat,
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
-    #[arg(short = 'p', value_name = "TEXT", required = true, num_args = 1.., allow_hyphen_values = true)]
-    prompt: Vec<String>,
+    #[arg(short = 'p', value_name = "TEXT", num_args = 1.., allow_hyphen_values = true)]
+    prompt: Option<Vec<String>>,
 }
 
 impl Cli {
-    fn prompt(&self) -> String {
-        self.prompt.join(" ")
+    fn prompt(&self) -> Option<String> {
+        self.prompt.as_ref().map(|parts| parts.join(" "))
     }
+
+    fn reads_stdin(&self) -> bool {
+        self.prompt.is_none()
+            || self
+                .prompt
+                .as_ref()
+                .is_some_and(|parts| parts.len() == 1 && parts[0] == "-")
+    }
+}
+
+#[derive(Debug, Error)]
+enum PromptError {
+    #[error("a prompt is required; pass -p <TEXT> or pipe text to stdin")]
+    Missing,
+    #[error("prompt must not be empty")]
+    Empty,
+    #[error("failed to read prompt from stdin: {0}")]
+    Read(#[source] io::Error),
+}
+
+impl PromptError {
+    fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Read(_) => ExitCode::FAILURE,
+            Self::Missing | Self::Empty => ExitCode::from(2),
+        }
+    }
+}
+
+fn resolve_prompt(
+    cli: &Cli,
+    mut stdin: impl Read,
+    stdin_is_terminal: bool,
+) -> Result<String, PromptError> {
+    if cli.prompt.is_none() && stdin_is_terminal {
+        return Err(PromptError::Missing);
+    }
+    let prompt = if cli.reads_stdin() {
+        let mut prompt = String::new();
+        stdin
+            .read_to_string(&mut prompt)
+            .map_err(PromptError::Read)?;
+        prompt
+    } else {
+        cli.prompt().unwrap_or_default()
+    };
+    if prompt.trim().is_empty() {
+        return Err(PromptError::Empty);
+    }
+    Ok(prompt)
 }
 
 pub fn run() -> ExitCode {
@@ -75,6 +135,14 @@ pub fn run() -> ExitCode {
             let code = err.exit_code() as u8;
             let _ = err.print();
             return ExitCode::from(code);
+        }
+    };
+
+    let prompt = match resolve_prompt(&cli, io::stdin(), io::stdin().is_terminal()) {
+        Ok(prompt) => prompt,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
         }
     };
 
@@ -104,10 +172,15 @@ pub fn run() -> ExitCode {
         }
     };
 
-    runtime.block_on(run_inner(&cli.prompt(), &config, &cwd))
+    runtime.block_on(run_inner(&prompt, &cli, &config, &cwd))
 }
 
-async fn run_inner(prompt: &str, config: &config::ResolvedConfig, cwd: &Path) -> ExitCode {
+async fn run_inner(
+    prompt: &str,
+    cli: &Cli,
+    config: &config::ResolvedConfig,
+    cwd: &Path,
+) -> ExitCode {
     let provider = match OpenAiProvider::new(config.provider_config()) {
         Ok(provider) => provider,
         Err(err) => {
@@ -141,11 +214,17 @@ async fn run_inner(prompt: &str, config: &config::ResolvedConfig, cwd: &Path) ->
         provider,
         tools,
         agent_config,
-        events,
+        events.clone(),
         AgentIdentity::new(AgentId::generate(), SessionId::generate()),
     );
 
-    let result = agent.run(prompt).await;
+    let result = {
+        let stdout = io::stdout();
+        let mut output = output::Output::new(cli.output_format, cli.stream, stdout.lock(), &events);
+        output
+            .run(agent.run_with_cancellation(prompt, cancellation(config.agent_timeout_secs())))
+            .await
+    };
     if config.analytics_enabled()
         && let Err(error) =
             analytics::write_report(agent.analytics(), &mut std::io::stderr().lock())
@@ -154,13 +233,54 @@ async fn run_inner(prompt: &str, config: &config::ResolvedConfig, cwd: &Path) ->
     }
 
     match result {
-        Ok(text) => {
-            println!("{text}");
-            ExitCode::SUCCESS
+        Ok(Ok(_)) => ExitCode::SUCCESS,
+        Ok(Err(err)) => {
+            let code = agent_error_exit_code(&err);
+            eprintln!("{err}");
+            code
         }
         Err(err) => {
             eprintln!("{err}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn agent_error_exit_code(error: &AgentError) -> ExitCode {
+    match error {
+        AgentError::Interrupted { signal: "SIGINT" } => ExitCode::from(130),
+        AgentError::Interrupted { signal: "SIGTERM" } => ExitCode::from(143),
+        _ => ExitCode::FAILURE,
+    }
+}
+
+async fn cancellation(timeout_secs: u64) -> AgentError {
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout_secs));
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => return AgentError::CancellationSetup(error.to_string()),
+        };
+        tokio::select! {
+            _ = deadline => AgentError::DeadlineExceeded { timeout_secs },
+            result = tokio::signal::ctrl_c() => match result {
+                Ok(()) => AgentError::Interrupted { signal: "SIGINT" },
+                Err(error) => AgentError::CancellationSetup(error.to_string()),
+            },
+            _ = terminate.recv() => AgentError::Interrupted { signal: "SIGTERM" },
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            _ = deadline => AgentError::DeadlineExceeded { timeout_secs },
+            result = tokio::signal::ctrl_c() => match result {
+                Ok(()) => AgentError::Interrupted { signal: "SIGINT" },
+                Err(error) => AgentError::CancellationSetup(error.to_string()),
+            },
         }
     }
 }
@@ -173,7 +293,7 @@ mod tests {
     fn joins_all_prompt_arguments() {
         let cli = Cli::try_parse_from(["windy", "-p", "hello", "from", "windy"]).unwrap();
 
-        assert_eq!(cli.prompt(), "hello from windy");
+        assert_eq!(cli.prompt().as_deref(), Some("hello from windy"));
     }
 
     #[test]
@@ -184,6 +304,8 @@ mod tests {
             "apfel",
             "--max-iterations",
             "4",
+            "--agent-timeout-secs",
+            "90",
             "--tool-timeout-secs",
             "45",
             "--tool-max-result-bytes",
@@ -210,6 +332,7 @@ mod tests {
 
         assert_eq!(cli.provider, Some(config::ProviderKind::Apfel));
         assert_eq!(cli.max_iterations, Some(4));
+        assert_eq!(cli.agent_timeout_secs, Some(90));
         assert_eq!(cli.tool_timeout_secs, Some(45));
         assert_eq!(cli.tool_max_result_bytes, Some(2048));
         assert_eq!(cli.bash_policy, Some(crate::tools::bash::BashPolicy::Allow));
@@ -222,12 +345,50 @@ mod tests {
         assert_eq!(cli.bash_max_stdout_bytes, Some(4096));
         assert_eq!(cli.bash_max_stderr_bytes, Some(1024));
         assert!(cli.analytics);
-        assert_eq!(cli.prompt(), "hello");
+        assert_eq!(cli.prompt().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn reads_prompt_from_stdin_when_prompt_is_absent_or_dash() {
+        for args in [vec!["windy"], vec!["windy", "-p", "-"]] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let prompt =
+                resolve_prompt(&cli, std::io::Cursor::new("hello\nfrom stdin"), false).unwrap();
+            assert_eq!(prompt, "hello\nfrom stdin");
+        }
     }
 
     #[test]
     fn rejects_missing_or_empty_prompt() {
-        assert!(Cli::try_parse_from(["windy"]).is_err());
+        let missing = Cli::try_parse_from(["windy"]).unwrap();
+        assert!(matches!(
+            resolve_prompt(&missing, std::io::Cursor::new(""), true),
+            Err(PromptError::Missing)
+        ));
+        assert_eq!(missing.prompt(), None);
         assert!(Cli::try_parse_from(["windy", "-p"]).is_err());
+
+        for args in [vec!["windy", "-p", "  \n"], vec!["windy"]] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                resolve_prompt(&cli, std::io::Cursor::new(" \n"), false),
+                Err(PromptError::Empty)
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_stream_with_jsonl() {
+        assert!(
+            Cli::try_parse_from([
+                "windy",
+                "--stream",
+                "--output-format",
+                "jsonl",
+                "-p",
+                "hello",
+            ])
+            .is_err()
+        );
     }
 }
