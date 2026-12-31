@@ -391,3 +391,242 @@ fn sigint_and_sigterm_cancel_agent_and_emit_jsonl_failure() {
         );
     }
 }
+
+fn tool_response(id: &str, name: &str, arguments: Value) -> MockResponse {
+    let arguments = serde_json::to_string(&arguments).unwrap();
+    let body = format!(
+        "{}data: [DONE]\n\n",
+        sse(json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": arguments}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+    );
+    MockResponse::Sse(body)
+}
+
+fn output_events(output: &Output) -> Vec<Value> {
+    String::from_utf8(output.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn cli_edits_code_runs_tests_and_reports_usage_and_process_metrics() {
+    let root = TempDir::new().unwrap();
+    std::fs::create_dir(root.path().join("src")).unwrap();
+    std::fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = \"windy-e2e-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("src/lib.rs"),
+        "pub fn answer() -> u32 { 0 }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn answers() {\n        assert_eq!(answer(), 42);\n    }\n}\n",
+    )
+    .unwrap();
+    let server = MockServer::start(vec![
+        tool_response(
+            "edit-1",
+            "edit",
+            json!({
+                "path": "src/lib.rs",
+                "old_string": "pub fn answer() -> u32 { 0 }",
+                "new_string": "pub fn answer() -> u32 { 42 }"
+            }),
+        ),
+        tool_response("bash-1", "bash", json!({"command": "cargo test"})),
+        text_response(&["fixed and tested"]),
+    ]);
+    let mut command = command(root.path(), &server.base_url);
+    command
+        .env("CARGO_TARGET_DIR", root.path().join("target"))
+        .args([
+            "--bash-allow",
+            "cargo test",
+            "--output-format",
+            "jsonl",
+            "--analytics",
+            "-p",
+            "fix the code and run its tests",
+        ]);
+
+    let output = run(&mut command);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let source = std::fs::read_to_string(root.path().join("src/lib.rs")).unwrap();
+    assert!(source.contains("pub fn answer() -> u32 { 42 }"));
+    let events = output_events(&output);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["sequence"], (index + 1) as u64);
+    }
+    assert!(events.iter().any(|event| {
+        event["type"] == "tool_call_finished"
+            && event["data"]["call_id"] == "edit-1"
+            && event["data"]["result"]["is_error"] == false
+            && event["data"]["result"]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("+pub fn answer() -> u32 { 42 }"))
+    }));
+    assert!(events.iter().any(|event| {
+        event["type"] == "tool_call_finished"
+            && event["data"]["call_id"] == "bash-1"
+            && event["data"]["result"]["is_error"] == false
+            && event["data"]["result"]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("exit_code: 0"))
+    }));
+    assert_eq!(events.last().unwrap()["type"], "agent_completed");
+    assert_eq!(
+        events.last().unwrap()["data"]["response"],
+        "fixed and tested"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let tool_messages = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .count();
+    assert_eq!(tool_messages, 2);
+
+    let diagnostics = stderr(&output);
+    assert!(diagnostics.contains(
+        "[analytics] usage responses=1 prompt_tokens=1 completion_tokens=2 total_tokens=3"
+    ));
+    let process = diagnostics
+        .lines()
+        .find(|line| line.starts_with("[analytics] process "))
+        .unwrap();
+    let startup = process
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("startup_ms="))
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    assert!(startup >= 0.0);
+    #[cfg(unix)]
+    {
+        let peak_rss = process
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("peak_rss_bytes="))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(peak_rss > 0);
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_children(root: &Path) {
+    let started = Instant::now();
+    loop {
+        let pids = ["shell.pid", "child.pid"].map(|name| {
+            std::fs::read_to_string(root.join(name))
+                .ok()
+                .and_then(|pid| pid.trim().parse::<i32>().ok())
+        });
+        if pids.iter().all(Option::is_some) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bash child processes did not start"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn assert_process_stopped(pid: &str) {
+    for attempt in 0..100 {
+        let status = Command::new("ps")
+            .args(["-p", pid, "-o", "stat="])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&status.stdout);
+        if !status.status.success() || state.trim().is_empty() || state.starts_with('Z') {
+            return;
+        }
+        assert!(attempt < 99, "process {pid} is still running: {state}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn assert_children_stopped(root: &Path) {
+    for name in ["shell.pid", "child.pid"] {
+        let pid = std::fs::read_to_string(root.join(name)).unwrap();
+        assert_process_stopped(pid.trim());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn deadline_and_signals_cancel_active_bash_and_leave_no_running_children() {
+    for (timeout_secs, signal, error, exit_code) in [
+        (1, None, "deadline", 1),
+        (30, Some(libc::SIGINT), "SIGINT", 130),
+        (30, Some(libc::SIGTERM), "SIGTERM", 143),
+    ] {
+        let root = TempDir::new().unwrap();
+        let bash = format!(
+            "echo $$ > '{}'; sleep 30 & echo $! > '{}'; wait",
+            root.path().join("shell.pid").display(),
+            root.path().join("child.pid").display()
+        );
+        let server = MockServer::start(vec![tool_response(
+            "bash-1",
+            "bash",
+            json!({"command": bash}),
+        )]);
+        let timeout = timeout_secs.to_string();
+        let child = command(root.path(), &server.base_url)
+            .args([
+                "--agent-timeout-secs",
+                &timeout,
+                "--bash-allow",
+                &bash,
+                "--output-format",
+                "jsonl",
+                "-p",
+                "wait",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        server.wait_for_requests(1);
+        wait_for_children(root.path());
+        if let Some(signal) = signal {
+            unsafe {
+                libc::kill(child.id() as i32, signal);
+            }
+        }
+
+        let output = child.wait_with_output().unwrap();
+
+        assert_eq!(output.status.code(), Some(exit_code), "{}", stderr(&output));
+        assert!(stderr(&output).contains(error));
+        let events = output_events(&output);
+        assert_eq!(events.last().unwrap()["type"], "agent_failed");
+        assert!(
+            events.last().unwrap()["data"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(error)
+        );
+        assert_children_stopped(root.path());
+    }
+}

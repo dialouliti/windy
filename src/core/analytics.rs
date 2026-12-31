@@ -1,5 +1,15 @@
 use std::{collections::BTreeMap, time::Duration};
 
+use crate::core::gateway::Usage;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageSummary {
+    pub responses: usize,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnalyticsOperation {
     Model { iteration: usize },
@@ -18,6 +28,7 @@ pub struct AnalyticsReport {
     pub total_duration: Duration,
     pub is_error: bool,
     pub operations: Vec<OperationMetric>,
+    pub usage: UsageSummary,
 }
 
 impl AnalyticsReport {
@@ -64,6 +75,25 @@ impl AnalyticsReport {
             duration,
             is_error,
         });
+    }
+
+    pub(crate) fn record_usage(&mut self, usage: Option<Usage>) {
+        let Some(usage) = usage else {
+            return;
+        };
+        self.usage.responses += 1;
+        self.usage.prompt_tokens = self
+            .usage
+            .prompt_tokens
+            .saturating_add(u64::from(usage.prompt_tokens));
+        self.usage.completion_tokens = self
+            .usage
+            .completion_tokens
+            .saturating_add(u64::from(usage.completion_tokens));
+        self.usage.total_tokens = self
+            .usage
+            .total_tokens
+            .saturating_add(u64::from(usage.total_tokens));
     }
 
     pub(crate) fn finish(&mut self, total_duration: Duration, is_error: bool) {
@@ -141,6 +171,7 @@ mod tests {
                     false,
                 ),
             ],
+            usage: UsageSummary::default(),
         };
 
         let model = report.model_summary();
@@ -156,6 +187,33 @@ mod tests {
         assert_eq!(grep.average_duration(), Duration::from_millis(10));
         assert_eq!(grep.max_duration, Duration::from_millis(15));
         assert_eq!(tools["database"].calls, 1);
+    }
+
+    #[test]
+    fn aggregates_usage_and_ignores_missing_values() {
+        let mut report = AnalyticsReport::default();
+
+        report.record_usage(Some(Usage {
+            prompt_tokens: 1,
+            completion_tokens: 2,
+            total_tokens: 3,
+        }));
+        report.record_usage(None);
+        report.record_usage(Some(Usage {
+            prompt_tokens: 10,
+            completion_tokens: 20,
+            total_tokens: 30,
+        }));
+
+        assert_eq!(
+            report.usage,
+            UsageSummary {
+                responses: 2,
+                prompt_tokens: 11,
+                completion_tokens: 22,
+                total_tokens: 33,
+            }
+        );
     }
 
     #[test]

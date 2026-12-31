@@ -156,6 +156,7 @@ impl<P: Provider> Agent<P> {
                 .record_model(iteration, model_started.elapsed(), false);
 
             let response = response.finish();
+            self.analytics.record_usage(response.usage);
             let message = response
                 .choices
                 .into_iter()

@@ -6,7 +6,7 @@ use std::{
     io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use clap::Parser;
@@ -129,6 +129,7 @@ fn resolve_prompt(
 }
 
 pub fn run() -> ExitCode {
+    let process_started = Instant::now();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
@@ -172,7 +173,7 @@ pub fn run() -> ExitCode {
         }
     };
 
-    runtime.block_on(run_inner(&prompt, &cli, &config, &cwd))
+    runtime.block_on(run_inner(&prompt, &cli, &config, &cwd, process_started))
 }
 
 async fn run_inner(
@@ -180,6 +181,7 @@ async fn run_inner(
     cli: &Cli,
     config: &config::ResolvedConfig,
     cwd: &Path,
+    process_started: Instant,
 ) -> ExitCode {
     let provider = match OpenAiProvider::new(config.provider_config()) {
         Ok(provider) => provider,
@@ -218,6 +220,7 @@ async fn run_inner(
         AgentIdentity::new(AgentId::generate(), SessionId::generate()),
     );
 
+    let startup_duration = process_started.elapsed();
     let result = {
         let stdout = io::stdout();
         let mut output = output::Output::new(cli.output_format, cli.stream, stdout.lock(), &events);
@@ -226,8 +229,11 @@ async fn run_inner(
             .await
     };
     if config.analytics_enabled()
-        && let Err(error) =
-            analytics::write_report(agent.analytics(), &mut std::io::stderr().lock())
+        && let Err(error) = analytics::write_report(
+            agent.analytics(),
+            analytics::ProcessMetrics::capture(startup_duration),
+            &mut std::io::stderr().lock(),
+        )
     {
         eprintln!("failed to write analytics: {error}");
     }
